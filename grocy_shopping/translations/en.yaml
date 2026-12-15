@@ -1,0 +1,13 @@
+configuration:
+  grocy_url:
+    name: Grocy address
+    description: Where Grocy answers, such as http://192.168.1.10:9192
+  grocy_api_key:
+    name: Grocy API key
+    description: In Grocy, open the wrench menu, then Manage API keys
+  price_check_time:
+    name: Daily price check
+    description: Time of day, such as 07:00
+  notify_service:
+    name: Notify this phone
+    description: The notify action without "notify.", such as mobile_app_pixel. Empty shows notifications inside Home Assistant only.

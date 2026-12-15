@@ -1,0 +1,13 @@
+# Changelog
+
+## 1.4.0
+- Enter due dates while reviewing a receipt
+
+## 1.3.2
+- A linked product without a price is shown as "not available now" for 30 days instead of as an error
+
+## 1.3.1
+- Jars and cans: use the weight without the liquid from Selver too
+
+## 1.3.0
+- Show the whole receipt, and mark an unknown letter in the picture

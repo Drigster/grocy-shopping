@@ -1,0 +1,850 @@
+#!/usr/bin/env python3
+"""Rimi and Selver prices, package sizes and nutrition for Grocy products.
+
+Asks each shop once per product and takes everything from that one answer:
+  - price, regular price, card price and price per kg/l (updated every time)
+  - package size as a unit conversion, such as 1 Pack = 250 Gram
+  - energy per stock unit in Grocy's own "Energy (kcal)" field
+  - nutrition per 100 g/ml in the "... per 100 g/ml" product fields (created when missing)
+Size, energy and nutrition are only filled in where Grocy has nothing yet. Where the shops
+differ, that is reported and the value is left out, unless --prefer says which to believe.
+
+Products are found by their "Rimi link" and "Selver link" fields, and at Selver also by
+barcode. Rimi doesn't know barcodes. Use grocy-match to link products.
+
+Usage:
+  grocy-prices                         all products
+  grocy-prices hapukoor                only products whose name contains "hapukoor"
+  grocy-prices --dry-run               show everything, write nothing
+  grocy-prices --prefer selver sai     where the shops differ, use Selver's values
+  grocy-prices --notify                desktop notification about anything new to fix
+
+Config: ~/.config/grocy-prices/config.ini
+    [grocy]
+    url = http://homeassistant.local:9192
+    api_key = ...
+Report of the last full run: ~/.local/state/grocy-prices/prices-report.txt
+"""
+import argparse
+import configparser
+import datetime as dt
+import html
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HOME = pathlib.Path.home()
+CONFIG = HOME / ".config/grocy-prices/config.ini"
+NOT_SOLD_FILE = HOME / ".config/grocy-prices/not-sold.json"  # written by grocy-match
+STATE = HOME / ".local/state/grocy-prices"
+PAGES = HOME / ".cache/grocy-prices/rimi-pages.json"
+
+SELVER_API = "https://www.selver.ee/api/catalog/vue_storefront_catalog_et/product/_search"
+SELVER_WEB = "https://www.selver.ee/"
+RIMI = "https://www.rimi.ee"
+RIMI_SEARCH = RIMI + "/epood/ee/otsing?query="
+SELVER_AGENT = "grocy-price-sync/1.0 (personal use, ~1 request/s)"
+RIMI_AGENT = "Mozilla/5.0 (X11; Linux x86_64) grocy-price-sync/1.0 (personal use, ~1 request/2s)"
+DELAY = {"selver": 1.0, "rimi": 2.0}  # seconds between requests to a shop
+NET_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError)
+
+# product field -> (caption, start of the row's name on rimi.ee)
+FIELDS = {
+    "nutrition_kcal": ("Energy, kcal per 100 g/ml", "energia"),
+    "nutrition_fat": ("Fat, g per 100 g/ml", "rasvad"),
+    "nutrition_saturated": ("Saturated fat, g per 100 g/ml", "millest küllastunud"),
+    "nutrition_carbs": ("Carbohydrates, g per 100 g/ml", "süsivesikud"),
+    "nutrition_sugar": ("Sugars, g per 100 g/ml", "millest suhkrud"),
+    "nutrition_fibre": ("Fibre, g per 100 g/ml", "kiudained"),
+    "nutrition_protein": ("Protein, g per 100 g/ml", "valgud"),
+    "nutrition_salt": ("Salt, g per 100 g/ml", "sool"),
+}
+SELVER_FIELDS = {
+    "nutrition_fat": "product_nutr_fats", "nutrition_saturated": "product_nutr_fats_acids",
+    "nutrition_carbs": "product_nutr_carbohydrates", "nutrition_sugar": "product_nutr_sugars",
+    "nutrition_protein": "product_nutr_proteins", "nutrition_salt": "product_nutr_salt",
+}
+SELVER_PER_100 = (20, 1004)  # product_nutr_unit: per 100 g, per 100 ml
+# unit on the page or in a name -> (Grocy unit, how many of those)
+SIZES = {"g": ("gram", 1), "kg": ("gram", 1000), "ml": ("milliliter", 1), "cl": ("milliliter", 10),
+         "l": ("milliliter", 1000), "tk": ("piece", 1)}
+# Grocy units that are weights or volumes themselves
+MEASURE = {"gram": ("gram", 1), "kilogram": ("gram", 1000), "milliliter": ("milliliter", 1), "liter": ("milliliter", 1000)}
+
+
+
+# --- Grocy -------------------------------------------------------------------
+
+def http_json(url, method="GET", body=None, headers=None, timeout=20):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+    return json.loads(raw) if raw else None
+
+
+class Grocy:
+    def __init__(self, url, key):
+        self.base = url.rstrip("/") + "/api/"
+        self.headers = {"GROCY-API-KEY": key, "Accept": "application/json"}
+
+    def get(self, path):
+        return http_json(self.base + path, headers=self.headers)
+
+    def put(self, path, body):
+        return http_json(self.base + path, "PUT", body, headers=self.headers)
+
+    def post(self, path, body=None):
+        return http_json(self.base + path, "POST", body if body is not None else {}, headers=self.headers)
+
+
+def connect():
+    """Grocy with the address and key from the config file."""
+    cfg = configparser.ConfigParser()
+    if not cfg.read(CONFIG):
+        sys.exit(f"Missing config {CONFIG}")
+    key = cfg.get("grocy", "api_key", fallback="").strip()
+    if not key or key == "CHANGE_ME":
+        sys.exit(f"Set api_key in {CONFIG}")
+    return Grocy(cfg.get("grocy", "url"), key)
+
+
+def load_not_sold():
+    """{shop: {product ids marked "not sold here"}}"""
+    try:
+        return {k: set(v) for k, v in json.loads(NOT_SOLD_FILE.read_text()).items()}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_not_sold(data):
+    NOT_SOLD_FILE.parent.mkdir(parents=True, exist_ok=True)
+    NOT_SOLD_FILE.write_text(json.dumps({k: sorted(v) for k, v in data.items()}, indent=1) + "\n")
+
+
+class Units:
+    """Grocy's unit names and ids."""
+
+    def __init__(self, grocy):
+        self.name = {int(u["id"]): u["name"] for u in grocy.get("objects/quantity_units")}
+        self.id = {n.lower(): i for i, n in self.name.items()}
+
+
+def ensure_fields(grocy):
+    """Create the nutrition fields Grocy doesn't have yet."""
+    have = {f["name"] for f in grocy.get("objects/userfields") if f["entity"] == "products"}
+    for i, (name, (caption, _)) in enumerate(FIELDS.items()):
+        if name not in have:
+            grocy.post("objects/userfields",
+                       {"entity": "products", "name": name, "caption": caption, "type": "number-decimal",
+                        "show_as_column_in_tables": 0, "sort_number": 40 + i})
+
+
+def add_conversion(grocy, pid, from_unit, to_unit, factor):
+    grocy.post("objects/quantity_unit_conversions",
+               {"product_id": pid, "from_qu_id": from_unit, "to_qu_id": to_unit, "factor": factor})
+
+
+def describe(conversion, nutrition):
+    short = {"gram": "g", "milliliter": "ml", "piece": "pcs"}
+    parts = []
+    if conversion:
+        parts.append(f"{conversion[1]:g} {short[conversion[0]]}")
+    if "nutrition_kcal" in nutrition:
+        parts.append(f"{nutrition['nutrition_kcal']:g} kcal/100")
+    return ", ".join(parts)
+
+
+# --- reading the shops' answers ----------------------------------------------
+
+def plain(fragment):
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", fragment))).strip()
+
+
+def number(text):
+    m = re.search(r"\d+(?:[.,]\d+)?", text)
+    return float(m[0].replace(",", ".")) if m else None
+
+
+def plausible(v):
+    """Rimi's tables are typed in by hand; drop one where the numbers can't belong together."""
+    if any(x > 100.5 for f, x in v.items() if f != "nutrition_kcal") or v.get("nutrition_kcal", 0) > 905:
+        return False
+    if all(f in v for f in ("nutrition_kcal", "nutrition_fat", "nutrition_carbs", "nutrition_protein")):
+        computed = 9 * v["nutrition_fat"] + 4 * (v["nutrition_carbs"] + v["nutrition_protein"])
+        # fibre, alcohol and sweeteners have energy that isn't in the sum, so it may be well below
+        return 0.5 * v["nutrition_kcal"] - 25 <= computed <= 1.25 * v["nutrition_kcal"] + 25
+    return True
+
+
+def parse_size(text):
+    """'250 g', '1,5 L', '4 x 250 ml', '6 tk' -> [unit, amount]"""
+    m = re.match(r"(?:(\d+) ?x ?)?(\d+(?:[.,]\d+)?) ?(kg|g|ml|cl|l|tk)\b", (text or "").strip().lower())
+    if not m or not number(m[2]):
+        return None
+    unit, factor = SIZES[m[3]]
+    return [unit, round(int(m[1] or 1) * number(m[2]) * factor, 3)]
+
+
+def size_from_name(name):
+    """Size in a name such as 'Verivorst 500g' or 'Red Bull 4x0,25l'; None if there isn't exactly one.
+    'Kurk 460g/240g' is the weight with and without the liquid: the second one counts."""
+    found = re.findall(r"(?:(\d+) ?x ?)?(\d+(?:,\d+)?) ?(kg|g|ml|cl|l)\b", name.lower())
+    sizes = [[SIZES[u][0], round(int(n or 1) * (number(v) or 0) * SIZES[u][1], 3)] for n, v, u in found]
+    if len(sizes) == 2 and re.search(r"\d ?(kg|g|ml|cl|l) ?/ ?\d", name.lower()):
+        (unit, full), (unit2, drained) = sizes
+        sizes = sizes[1:] if unit == unit2 and drained < full else []
+    return sizes[0] if len(sizes) == 1 and sizes[0][1] else None
+
+
+_last = {"selver": 0.0, "rimi": 0.0}
+_turn = {"selver": threading.Lock(), "rimi": threading.Lock()}
+
+
+def selver_search(**params):
+    """Query Selver's catalogue; params go into the URL (request=<json> or q=<lucene>)."""
+    url = SELVER_API + "?" + urllib.parse.urlencode(params)
+    with _turn["selver"]:
+        time.sleep(max(0, DELAY["selver"] - (time.monotonic() - _last["selver"])))
+        try:
+            res = http_json(url, headers={"User-Agent": SELVER_AGENT, "Accept": "application/json"})
+        finally:
+            _last["selver"] = time.monotonic()
+    return [h["_source"] for h in res.get("hits", {}).get("hits", [])]
+
+
+def by_query(query, size=1):
+    return selver_search(request=json.dumps({"query": query, "size": size}))
+
+
+def find_by_eans(eans):
+    if not eans:
+        return None
+    hits = by_query({"bool": {"should": [
+        {"terms": {"product_main_ean": eans}},
+        {"terms": {"product_other_ean": eans}},
+    ], "minimum_should_match": 1}})
+    return hits[0] if hits else None
+
+
+def find_by_link(link):
+    slug = urllib.parse.urlparse(link.strip()).path.strip("/").split("/")[-1]
+    if not slug:
+        return None
+    hits = by_query({"bool": {"should": [
+        {"term": {"url_key": slug}}, {"term": {"url_path": slug}}], "minimum_should_match": 1}})
+    return hits[0] if hits else None
+
+
+def selver_suggestions(name, n=3):
+    words = re.sub(r"[^\w\s]", " ", name).split()
+    if not words:
+        return []
+    # Selver's search is fuzzy, so fetch a wider set and rank it ourselves: a word
+    # counts as present if the Selver name contains its first 4 letters (copes with
+    # Estonian word endings, e.g. kefir/keefir is not caught but mustika/mustikas is).
+    keys = [w.lower()[:4] for w in words if len(w) >= 3 and not w.isdigit()]
+    if not keys:
+        return []
+    try:
+        pool = {}
+        for q in (" ".join(words), words[0]):
+            for s in selver_search(q=q, size=20):
+                pool.setdefault(s.get("sku"), s)
+    except (urllib.error.URLError, ValueError):
+        return []
+    scored = []
+    for s in pool.values():
+        hay = (s.get("name") or "").lower()
+        score = sum(k in hay for k in keys)
+        if score:
+            scored.append((score, s))
+    scored.sort(key=lambda x: -x[0])
+    return [s for _, s in scored[:n]]
+
+
+def regular_price(src):
+    """Price for the public customer group (0); falls back to the first entry."""
+    prices = src.get("prices") or []
+    p = next((x for x in prices if x.get("customer_group_id") == 0), prices[0] if prices else None)
+    if not p:
+        return None, False, None
+    return round(float(p["price"]), 2), bool(p.get("is_discount")), round(float(p.get("original_price") or p["price"]), 2)
+
+
+# Customer group for Selver's card price (−10% card tier; groups 4, 7,
+# 11 and 13 had identical prices on 496 sampled products, checked 2026-12-15).
+CARD_GROUP = 4
+SELVER_KG = 75  # product_compare_unit of goods priced per kg
+
+
+def card_price(src):
+    p = next((x for x in src.get("prices") or [] if x.get("customer_group_id") == CARD_GROUP), None)
+    return round(float(p["price"]), 2) if p else None
+
+
+def selver_size(src):
+    """(size, full size or None). Selver's package size includes the liquid in jars and cans;
+    the weight its price per kg is based on doesn't, so that one is the size if it is smaller."""
+    size = parse_size(src.get("product_volume"))
+    weight = float(src.get("product_compare_unit_factor") or 0) * 1000
+    if src.get("product_compare_unit") == SELVER_KG and size and size[0] != "piece" and 0 < weight < 0.95 * size[1]:
+        return ["gram", round(weight, 1)], size
+    return size, None
+
+
+def selver_item(src):
+    """A Selver catalogue entry as a shop item (see Shop)."""
+    values = {}
+    energy = src.get("product_nutr_energy") or ""
+    kcal, kj = re.search(r"([\d.,]+) ?kcal", energy), re.search(r"([\d.,]+) ?kJ", energy)
+    if (kcal or kj) and src.get("product_nutr_unit") in SELVER_PER_100:
+        values["nutrition_kcal"] = number(kcal[1]) if kcal else round(number(kj[1]) / 4.184)
+        for field, key in SELVER_FIELDS.items():
+            if src.get(key) not in (None, "") and (v := number(str(src[key]))) is not None:
+                values[field] = v
+    price, sale, regular = regular_price(src)
+    size, full = selver_size(src)
+    return {"id": str(src.get("sku")), "name": src.get("name"),
+            "url": SELVER_WEB + (src.get("url_path") or src.get("url_key") or ""),
+            "price": price, "sale": sale, "regular": regular if sale else None, "card": card_price(src),
+            "unit_price": round(float(src["unit_price"]), 2) if src.get("unit_price") else None,
+            "size": size, "full_size": full, "nutrition": values if plausible(values) else {}}
+
+
+def rimi_fetch(url):
+    with _turn["rimi"]:
+        time.sleep(max(0, DELAY["rimi"] - (time.monotonic() - _last["rimi"])))
+        req = urllib.request.Request(url, headers={"User-Agent": RIMI_AGENT, "Accept-Language": "et,en"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.read().decode("utf-8", "replace")
+        finally:
+            _last["rimi"] = time.monotonic()
+
+
+def euro(text):
+    """'1,65 €' / '0,93 €/l' -> 1.65 / 0.93"""
+    m = re.search(r"(\d+(?:[.,]\d+)?)", text or "")
+    return round(float(m.group(1).replace(",", ".")), 2) if m else None
+
+
+def rimi_search(query):
+    """Products from a Rimi search page: id, name, price, regular price, unit price, url."""
+    page = rimi_fetch(RIMI_SEARCH + urllib.parse.quote(query))
+    items = []
+    for chunk in page.split('<li class="product-grid__item')[1:]:
+        m = re.search(r"data-gtm-eec-product='([^']+)'", chunk) or re.search(r'data-gtm-eec-product="([^"]+)"', chunk)
+        href = re.search(r'href="(/epood/ee/tooted/[^"]+/p/\d+)"', chunk)
+        if not m:
+            continue
+        try:
+            g = json.loads(html.unescape(m.group(1)))
+        except ValueError:
+            continue
+        old = re.search(r"Tavahind:\s*([\d.,]+)", chunk)
+        unit = re.search(r"Hind ühiku kohta:\s*([\d.,]+)", chunk)
+        items.append({
+            "id": str(g.get("id")), "name": g.get("name"), "price": round(float(g["price"]), 2),
+            "regular": euro(old.group(1)) if old else None,
+            "unit": euro(unit.group(1)) if unit else None,
+            "url": RIMI + href.group(1) if href else None,
+        })
+    return items
+
+
+def rimi_suggestions(name, n=3):
+    words = re.sub(r"[^\w\s]", " ", name).split()
+    keys = [w.lower()[:4] for w in words if len(w) >= 3 and not w.isdigit()]
+    if not keys:
+        return []
+    pool = {}
+    for q in dict.fromkeys((" ".join(words), words[0])):
+        try:
+            for it in rimi_search(q):
+                pool.setdefault(it["id"], it)
+        except (urllib.error.URLError, ValueError):
+            pass
+    scored = sorted(((sum(k in (it["name"] or "").lower() for k in keys), it) for it in pool.values()),
+                    key=lambda x: -x[0])
+    return [it for s, it in scored[:n] if s]
+
+
+def rimi_parse(page, url=None):
+    """A product page as a shop item (see Shop), or None if it has no price."""
+    item = None
+    for block in re.findall(r'<script type="application/ld\+json"[^>]*>(.*?)</script>', page, re.S):
+        try:
+            data = json.loads(block, strict=False)  # descriptions may contain raw newlines
+        except ValueError:
+            continue
+        for d in data if isinstance(data, list) else [data]:
+            if isinstance(d, dict) and d.get("@type") == "Product" and d.get("offers") and not item:
+                offer = d["offers"][0] if isinstance(d["offers"], list) else d["offers"]
+                item = {"id": str(d.get("sku")), "name": d.get("name"), "url": url,
+                        "price": round(float(offer["price"]), 2)}  # per kg for loose goods
+    if not item:
+        return None
+    shown = re.search(r'class="price-wrapper(.*?)class="cta-wrapper', page, re.S)
+    shown = shown[1] if shown else ""
+    old = re.search(r'class="price__old-price">\s*([\d.,]+)', shown)
+    per = re.search(r'class="price-per">\s*([\d.,]+)', shown)
+    item.update(sale="-has-old-price" in shown.split(">", 1)[0], regular=euro(old[1]) if old else None,
+                unit_price=euro(per[1]) if per else None, card=None, size=None, nutrition={})
+
+    m = re.search(r"identifier: 'details'.*?html: (\"(?:[^\"\\]|\\.)*\")", page, re.S)
+    if not m:
+        return item
+    body = json.loads(m[1])
+    for label, value in re.findall(r"<dt[^>]*>(.*?)</dt>\s*<dd[^>]*>(.*?)</dd>", body, re.S):
+        if plain(label) == "Kogus":
+            item["size"] = parse_size(plain(value))
+    table, values = re.search(r"<table.*?</table>", body, re.S), {}
+    if table and re.search(r"100 ?(g|ml)", plain(table[0])):
+        for row in re.findall(r"<tr[^>]*>(.*?)</tr>", table[0], re.S):
+            cells = [plain(x) for x in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)]
+            if len(cells) != 2:
+                continue
+            field = next((f for f, (_, start) in FIELDS.items() if cells[0].lower().startswith(start)), None)
+            if not field or field in values:
+                continue
+            if field == "nutrition_kcal":
+                kcal, kj = re.search(r"([\d.,]+) ?kcal", cells[1]), re.search(r"([\d.,]+) ?kJ", cells[1])
+                value = number(kcal[1]) if kcal else round(number(kj[1]) / 4.184) if kj else None
+            else:
+                value = number(cells[1])
+            if value is not None:
+                values[field] = value
+    item["nutrition"] = values if plausible(values) else {}
+    return item
+
+
+_pages = threading.Lock()
+
+
+def rimi_page(url, max_age=0):
+    """The item on a product page. max_age: seconds an earlier answer may be reused for."""
+    def stored():
+        try:
+            return json.loads(PAGES.read_text())
+        except (OSError, ValueError):
+            return {}
+    with _pages:
+        hit = stored().get(url)
+    if hit and time.time() - hit["time"] < max_age:
+        return hit["item"]
+    item = rimi_parse(rimi_fetch(url), url)
+    if item:
+        with _pages:
+            now = time.time()
+            cache = {k: v for k, v in stored().items() if now - v["time"] < 14 * 86400}
+            cache[url] = {"time": now, "item": item}
+            PAGES.parent.mkdir(parents=True, exist_ok=True)
+            PAGES.write_text(json.dumps(cache, ensure_ascii=False) + "\n")
+    return item
+
+
+# --- the two shops behind one interface --------------------------------------
+
+class Shop:
+    """find() and suggest() give items: dicts with id, name, url, price, sale, regular, card,
+    unit_price, size ([unit, amount] or None) and nutrition ({field: value})."""
+    key = label = ""
+    fields = ()  # what prices are stored in, cleared when a product is unlinked
+
+    def find(self, link, eans=(), max_age=0):
+        raise NotImplementedError
+
+    def suggest(self, query, n=6):
+        raise NotImplementedError
+
+    def values(self, item, now):
+        """Product fields for an item."""
+        out = {f"{self.key}_price": item["price"], f"{self.key}_discount": "1" if item["sale"] else "0",
+               f"{self.key}_updated": now}
+        if item["unit_price"]:
+            out[f"{self.key}_unit_price"] = item["unit_price"]
+        return out
+
+    def line(self, item):
+        return (f"{item['name']} — €{item['price']:.2f}" + (f", was €{item['regular']:.2f}" if item.get("regular") else "")
+                + (f", card €{item['card']:.2f}" if item.get("card") and item["card"] < item["price"] else ""))
+
+
+class Rimi(Shop):
+    key, label = "rimi", "Rimi"
+    fields = ("rimi_price", "rimi_unit_price", "rimi_discount", "rimi_updated")
+
+    def find(self, link, eans=(), max_age=0):
+        return rimi_page(link, max_age) if link else None
+
+    def suggest(self, query, n=6):
+        return [i for i in rimi_suggestions(query, n) if i.get("url")]
+
+
+class Selver(Shop):
+    key, label = "selver", "Selver"
+    fields = ("selver_price", "selver_card_price", "selver_unit_price", "selver_discount", "selver_updated")
+
+    def find(self, link, eans=(), max_age=0):
+        src = (find_by_link(link) if link else None) or find_by_eans(list(eans))
+        item = src and selver_item(src)
+        return item if item and item["price"] is not None else None
+
+    def suggest(self, query, n=6):
+        return [i for i in map(selver_item, selver_suggestions(query, n)) if i["price"] is not None]
+
+    def values(self, item, now):
+        out = super().values(item, now)
+        if item["card"] is not None:
+            out["selver_card_price"] = item["card"]
+        return out
+
+
+SHOPS = {"rimi": Rimi(), "selver": Selver()}
+
+
+# --- size and nutrition: comparing, and what to fill in ----------------------
+
+def plan(stock_unit, size, nutrition, pieces=1, known=None):
+    """(conversion (unit, amount) or None, kcal per stock unit or None)
+
+    stock_unit: name of the unit the product is counted in. pieces: how many of those are in
+    the package the size is about. known: an existing conversion to use instead of the size."""
+    stock_unit = stock_unit.lower()
+    conversion = None
+    if stock_unit in MEASURE:
+        measured = MEASURE[stock_unit]
+    elif known:
+        measured = known
+    elif size and size[0] != stock_unit:
+        measured = conversion = (size[0], round(size[1] / pieces, 3))
+    else:
+        measured = None
+    kcal = nutrition.get("nutrition_kcal")
+    if kcal is None or not measured or measured[0] == "piece":
+        return conversion, None
+    return conversion, round(kcal * measured[1] / 100, 1)
+
+
+def text_size(size):
+    return f"{size[1]:g} " + {"gram": "g", "milliliter": "ml", "piece": "pcs"}[size[0]]
+
+
+def same_size(a, b):
+    if a[0] == b[0]:
+        return abs(a[1] - b[1]) <= 0.02 * max(a[1], b[1])
+    if "piece" in (a[0], b[0]):
+        return None  # 6 eggs and 330 g can't be compared
+    return 0.9 <= a[1] / b[1] <= 1.1  # grams against millilitres, as for yogurt drinks
+
+
+def compare(a, b):
+    """Fields where two nutrition tables differ by more than rounding."""
+    out = []
+    for f in FIELDS:
+        if f in a and f in b:
+            slack = {"nutrition_kcal": 5, "nutrition_salt": 0.15}.get(f, 0.6)
+            if abs(a[f] - b[f]) > max(slack, 0.1 * max(a[f], b[f])):
+                out.append(f)
+    return out
+
+
+def combine(rimi_d, selver_d, prefer=None):
+    """One size and nutrition table from both shops, plus a list of differences."""
+    shops = {"rimi": rimi_d, "selver": selver_d}
+    notes, out = [], {"size": None, "nutrition": {}}
+    for part in ("size", "nutrition"):
+        have = {k: d[part] for k, d in shops.items() if d and d[part]}
+        if len(have) < 2:
+            out[part] = next(iter(have.values()), out[part])
+            continue
+        r, s = have["rimi"], have["selver"]
+        if part == "size":
+            full = selver_d.get("full_size")  # Rimi may give the weight with the liquid
+            if same_size(r, s) is False and not (full and same_size(r, full)):
+                notes.append(f"package size: Rimi {text_size(r)}, Selver {text_size(s)}")
+                out[part] = have[prefer] if prefer else None
+            else:
+                out[part] = r
+        else:
+            # Rimi's values plus rows only Selver has, without the ones that differ
+            fields = compare(r, s)
+            out[part] = {**s, **r}
+            for f in fields:
+                if prefer:
+                    out[part][f] = have[prefer][f]
+                else:
+                    del out[part][f]
+            if fields:
+                notes.append("per 100 g/ml: " + "; ".join(
+                    f"{f.split('_')[1]} Rimi {r[f]:g}, Selver {s[f]:g}" for f in fields))
+    return out, notes
+
+
+def describe(conversion, nutrition):
+    parts = [text_size(conversion)] if conversion else []
+    if "nutrition_kcal" in nutrition:
+        parts.append(f"{nutrition['nutrition_kcal']:g} kcal/100")
+    return ", ".join(parts)
+
+
+def propose(row, units, prefer=None):
+    """(conversion, kcal, fields, differences): what Grocy is still missing for a check() row."""
+    p = row["product"]
+    uf = p.get("userfields") or {}
+    d, notes = combine(row["rimi"], row["selver"], prefer)
+    conversion, kcal = plan(units.name.get(int(p["qu_id_stock"]), ""), d["size"], d["nutrition"], known=row["known"])
+    if conversion and conversion[0] not in units.id:
+        conversion = None
+    if float(p.get("calories") or 0):
+        kcal = None
+    fields = {f: f"{v:g}" for f, v in d["nutrition"].items() if uf.get(f) in (None, "")}
+    return conversion, kcal, fields, notes
+
+
+def plan_text(p, units, conversion, kcal, fields):
+    unit, out = units.name[int(p["qu_id_stock"])], []
+    if conversion:
+        out.append(f"1 {unit} = {conversion[1]:g} {units.name[units.id[conversion[0]]]}")
+    if kcal:
+        out.append(f"{kcal:g} kcal per {unit}")
+    if fields:
+        out.append("per 100 g/ml: " + ", ".join(f"{f.split('_')[1]} {v}" for f, v in fields.items()))
+    return out
+
+
+def fill(grocy, units, p, conversion, kcal, fields):
+    """Write to Grocy, and to p, so that a second call has nothing left to do."""
+    if conversion:
+        add_conversion(grocy, int(p["id"]), int(p["qu_id_stock"]), units.id[conversion[0]], conversion[1])
+    if kcal:
+        grocy.put(f"objects/products/{p['id']}", {"calories": kcal})
+        p["calories"] = kcal
+    if fields:
+        grocy.put(f"userfields/products/{p['id']}", fields)
+        p["userfields"] = {**(p.get("userfields") or {}), **fields}
+
+
+def use_shop(grocy, units, row, shop):
+    """Take size and nutrition from one shop, replacing what Grocy has."""
+    p = next(x for x in grocy.get("objects/products") if int(x["id"]) == int(row["product"]["id"]))
+    item, su = row[shop], int(p["qu_id_stock"])
+    conversion, kcal = plan(units.name.get(su, ""), item["size"], item["nutrition"])
+    if conversion and conversion[0] in units.id:
+        to = units.id[conversion[0]]
+        old = next((q for q in grocy.get("objects/quantity_unit_conversions") if q.get("product_id")
+                    and (int(q["product_id"]), int(q["from_qu_id"]), int(q["to_qu_id"])) == (int(p["id"]), su, to)), None)
+        if old:
+            grocy.put(f"objects/quantity_unit_conversions/{old['id']}", {"factor": conversion[1]})
+        else:
+            add_conversion(grocy, int(p["id"]), su, to, conversion[1])
+    if item["nutrition"]:
+        ensure_fields(grocy)
+    fill(grocy, units, p, None, kcal, {f: f"{v:g}" for f, v in item["nutrition"].items()})
+
+
+# --- the check itself --------------------------------------------------------
+
+AWAY_DAYS = 30
+
+
+def away(uf, shop):
+    """For a link that gives no price: (last price, its date) if the product had one in the last
+    AWAY_DAYS days, so it is probably only out of stock. Otherwise None: the link may be wrong."""
+    price, when = uf.get(f"{shop}_price"), uf.get(f"{shop}_updated")
+    try:
+        date = dt.date.fromisoformat(str(when)[:10])
+        return (float(price), date) if (dt.date.today() - date).days <= AWAY_DAYS else None
+    except (TypeError, ValueError):
+        return None
+
+
+class Report:
+    """Result of check(). rows: one dict per product with product, known, rimi, selver, filled,
+    away (shops where it is not available now) and differences. issues: things only a person can fix. failed: shops that didn't answer at all."""
+
+    def __init__(self, now, dry_run):
+        self.now, self.dry_run, self.rows, self.issues, self.failed = now, dry_run, [], [], []
+        self.counts = {s: {"updated": 0, "away": 0, "open": 0, "errors": 0} for s in SHOPS}
+
+    def issue(self, shop, kind, product, text):
+        self.issues.append({"key": f"{shop}:{kind}:{product}", "shop": shop, "kind": kind,
+                            "product": product, "text": text})
+
+    def summary(self, shop):
+        n = self.counts[shop]
+        return f"updated {n['updated']}, not available now {n['away']}, not linked {n['open']}, errors {n['errors']}"
+
+    def text(self):
+        out = [f"Price check {self.now}{' (dry run, nothing written)' if self.dry_run else ''}"]
+        out += [f"  {s.label}: {self.summary(k)}" for k, s in SHOPS.items()]
+        for r in self.rows:
+            found = [(s, r[k]) for k, s in SHOPS.items() if r[k]]
+            if found:
+                out.append(f"\n{r['product']['name']}")
+                out += [f"    {s.label}: {s.line(item)}" for s, item in found]
+                out += [f"    filled in: {t}" for t in r["filled"]]
+                out += [f"    shops differ: {t}" for t in r["differences"]]
+        for title, kind in (("Not available now", "away"), ("Not linked, use grocy-match", "open"), ("Errors", "error")):
+            if hits := [i for i in self.issues if i["kind"] == kind]:
+                out += [f"\n== {title}"] + [f"  {i['product']}: {SHOPS[i['shop']].label}, {i['text']}" for i in hits]
+        return "\n".join(out)
+
+
+def check(grocy, text="", prefer=None, dry_run=False, progress=None, only=None):
+    """Look up products at both shops and update Grocy. Returns a Report. only: product ids."""
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    report, units, not_sold = Report(now, dry_run), Units(grocy), load_not_sold()
+    known, barcodes, fields_ready = {}, {}, False
+    for q in grocy.get("objects/quantity_unit_conversions"):
+        if q.get("product_id"):
+            key, to = (int(q["product_id"]), int(q["from_qu_id"])), units.name.get(int(q["to_qu_id"]), "").lower()
+            if to in MEASURE:
+                known[key] = (MEASURE[to][0], float(q["factor"]) * MEASURE[to][1])
+            elif to == "piece":
+                known.setdefault(key, ("piece", float(q["factor"])))
+    for b in grocy.get("objects/product_barcodes"):
+        barcodes.setdefault(int(b["product_id"]), []).append(re.sub(r"\D", "", b["barcode"]))
+    products = [p for p in grocy.get("objects/products") if str(p.get("active", 1)) == "1"]
+    parents = {int(p["parent_product_id"]) for p in products if p.get("parent_product_id")}
+    products = [p for p in products if text.lower() in p["name"].lower() and (only is None or int(p["id"]) in only)]
+
+    for n, p in enumerate(sorted(products, key=lambda p: p["name"].lower())):
+        pid, name, uf = int(p["id"]), p["name"], p.get("userfields") or {}
+        if progress:
+            progress(n, len(products), name)
+        row = {"product": p, "known": known.get((pid, int(p["qu_id_stock"]))), "rimi": None, "selver": None,
+               "filled": [], "away": [], "differences": []}
+        values, complete = {}, True
+        for key, shop in SHOPS.items():
+            if pid in not_sold.get(key, ()):
+                continue
+            link = (uf.get(f"{key}_link") or "").strip()
+            eans = [e for e in barcodes.get(pid, []) if e]
+            try:
+                item = row[key] = shop.find(link, eans)
+            except (*NET_ERRORS, ValueError, KeyError, TypeError) as e:
+                report.counts[key]["errors"] += 1
+                report.issue(key, "error", name, str(getattr(e, "reason", None) or e))
+                complete = False
+                continue
+            if item:
+                values.update(shop.values(item, now))
+                if not link:
+                    values[f"{key}_link"] = item["url"]
+                report.counts[key]["updated"] += 1
+            elif link and (last := away(uf, key)):
+                row["away"].append(key)
+                report.counts[key]["away"] += 1
+                report.issue(key, "away", name, f"last price €{last[0]:.2f} on {last[1]}")
+            elif link:
+                report.counts[key]["errors"] += 1
+                since = f" for over {AWAY_DAYS} days" if uf.get(f"{key}_updated") else ""
+                report.issue(key, "error", name, f"no price{since}, check the link: {link}")
+            elif pid not in parents:  # group products such as "Tomatoes" aren't sold themselves
+                report.counts[key]["open"] += 1
+                report.issue(key, "open", name, "not linked yet")
+        conversion = kcal = None
+        fields = {}
+        if complete:  # with one shop missing, a difference would go unnoticed
+            conversion, kcal, fields, row["differences"] = propose(row, units, prefer)
+            row["filled"] = plan_text(p, units, conversion, kcal, fields)
+            for note in row["differences"]:
+                report.issue("rimi", "differs", name, note)
+        report.rows.append(row)
+        if dry_run:
+            continue
+        if fields and not fields_ready:
+            ensure_fields(grocy)
+            fields_ready = True
+        if values or fields or conversion or kcal:
+            fill(grocy, units, p, conversion, kcal, {**values, **fields})
+    for key, n in report.counts.items():
+        # many products gone at once means the shop's site has a problem or has changed
+        if n["errors"] + n["away"] > 2 and not n["updated"]:
+            report.failed.append(key)
+    return report
+
+
+# --- notifications -----------------------------------------------------------
+
+FIX_HINT = "Run grocy-match to link products."
+LOG_HINT = f"Report: {STATE / 'prices-report.txt'}"
+
+
+def desktop(title, body, urgency="normal"):
+    subprocess.run(["notify-send", "-a", "Grocy prices", "-i", "grocy", "-u", urgency, title, body], check=False)
+
+
+def notify(report, send=desktop):
+    """Tell about issues that weren't there last time, so nothing is repeated every day."""
+    seen_file = STATE / "notified.json"
+    try:
+        seen = set(json.loads(seen_file.read_text()))
+    except (OSError, ValueError):
+        seen = set()
+    issues = [i for i in report.issues if i["shop"] not in report.failed and i["kind"] != "away"]
+    if report.failed:
+        send("Grocy price check failed",
+             f"No prices from {', '.join(SHOPS[s].label for s in report.failed)} this time.\n{LOG_HINT}", "critical")
+    new = [i for i in issues if i["key"] not in seen]
+    if new:
+        def names(hits):
+            unique = list(dict.fromkeys(i["product"] for i in hits))
+            return ", ".join(unique[:6]) + (f" +{len(unique) - 6} more" if len(unique) > 6 else "")
+        lines = [f"{s.label}: {names(hits)}" for k, s in SHOPS.items()
+                 if (hits := [i for i in new if i["shop"] == k and i["kind"] == "open"])]
+        if lines:
+            lines.append(FIX_HINT)
+        lines += [f"{i['product']}: {i['text'][:120]}" for i in new if i["kind"] == "differs"][:4]
+        lines += [f"{SHOPS[i['shop']].label} error, {i['product']}: {i['text'][:80]}" for i in new if i["kind"] == "error"][:3]
+        count = len({i["product"] for i in new})
+        send(f"Grocy prices: {count} product{'s need' if count > 1 else ' needs'} attention", "\n".join(lines))
+    # fixed issues drop out, and are told again if they come back
+    keep = {k for k in seen if k.split(":", 1)[0] in report.failed}
+    STATE.mkdir(parents=True, exist_ok=True)
+    seen_file.write_text(json.dumps(sorted({i["key"] for i in issues} | keep), ensure_ascii=False, indent=1) + "\n")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=__doc__.split("\n", 2)[2],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("filter", nargs="?", default="", metavar="TEXT")
+    ap.add_argument("--dry-run", action="store_true", help="show everything, write nothing")
+    ap.add_argument("--prefer", choices=list(SHOPS), help="which shop to believe where they differ")
+    ap.add_argument("--notify", action="store_true", help="desktop notification about anything new to fix")
+    args = ap.parse_args()
+    tty = sys.stdout.isatty()
+
+    def progress(n, of, name):
+        print(f"  {n + 1}/{of} {name[:60]:<64}", end="\r", flush=True)
+    try:
+        report = check(connect(), args.filter, args.prefer, args.dry_run, progress if tty else None)
+    except NET_ERRORS as e:
+        reason = getattr(e, "reason", None) or e
+        if args.notify:
+            desktop("Grocy price check failed", f"Can't reach Grocy: {reason}", "critical")
+        sys.exit(f"Grocy: {reason}")
+    if tty:
+        print(" " * 78, end="\r")
+    print(report.text())
+    if not args.dry_run and not args.filter:
+        STATE.mkdir(parents=True, exist_ok=True)
+        (STATE / "prices-report.txt").write_text(report.text() + "\n")
+        if args.notify:
+            notify(report)
+    return 1 if report.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

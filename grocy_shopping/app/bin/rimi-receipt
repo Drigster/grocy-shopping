@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""Read digital receipts (PDF) from the Rimi app.
+
+The PDF holds only a picture, but the text in it is drawn with a fixed 8x12 pixel font,
+so characters are matched pixel by pixel against known shapes instead of using OCR.
+A character that isn't known yet is shown as � and can be added with --teach.
+
+Usage:
+  rimi-receipt receipt.pdf            items and totals as a table
+  rimi-receipt --json *.pdf           JSON (a list, one object per receipt)
+  rimi-receipt --csv *.pdf            one row per item
+  rimi-receipt --text receipt.pdf     the recognised text, for checking
+  rimi-receipt --teach receipt.pdf    name unknown characters, then remember them
+
+Sums are checked against the receipt's own totals. Exit code 1 = something didn't add up,
+wasn't readable, or the file isn't a Rimi receipt; the details are on stderr.
+
+Needs: pdfimages (poppler), python-numpy, python-pillow.
+Known characters: ~/.local/share/rimi-receipt/glyphs.json
+"""
+import argparse
+import csv
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+from decimal import Decimal
+
+import numpy as np
+from PIL import Image
+
+GLYPHS = pathlib.Path.home() / ".local/share/rimi-receipt/glyphs.json"
+WIDTH, LEFT, CW, CH, COLS = 346, 5, 8, 12, 42  # picture width, left margin, cell size, columns
+MAX_DIST = 2.2   # same character differs by up to ~1.4 (JPEG noise); different ones by 3.0 or more
+MIN_INK = 1.5    # less ink than this in a cell is noise
+UNKNOWN = "\ufffd"
+ACC = 2          # rows above a line that accents on capitals (Õ, Ä, Š) reach into
+DEBUG = None
+
+
+class ReceiptError(Exception):
+    pass
+
+
+# --- picture -> text ---------------------------------------------------------
+
+def load_glyphs():
+    try:
+        raw = json.loads(GLYPHS.read_text())
+    except FileNotFoundError:
+        raise ReceiptError(f"missing character shapes: {GLYPHS}")
+    return {c: np.frombuffer(bytes.fromhex(h), np.uint8).reshape(ACC + CH, CW).astype(np.float32) / 255 for c, h in raw.items()}
+
+
+def save_glyphs(glyphs):
+    GLYPHS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = GLYPHS.with_suffix(".tmp")
+    tmp.write_text(json.dumps({c: np.round(g * 255).astype(np.uint8).tobytes().hex()
+                               for c, g in sorted(glyphs.items())}, ensure_ascii=False, indent=0) + "\n")
+    tmp.replace(GLYPHS)
+
+
+def load_picture(pdf):
+    """The receipt as an array, 0 = white, 1 = black. Several pages are stacked."""
+    with tempfile.TemporaryDirectory() as d:
+        r = subprocess.run(["pdfimages", "-png", str(pdf), f"{d}/p"], capture_output=True, text=True)
+        if r.returncode:
+            raise ReceiptError("This PDF can't be opened. It may be damaged or not fully downloaded.")
+        pages = [np.asarray(Image.open(f).convert("L")) for f in sorted(pathlib.Path(d).glob("p-*.png"))]
+    pages = [p for p in pages if p.shape[1] == WIDTH]
+    if not pages:
+        raise ReceiptError(f"no {WIDTH} px wide receipt picture inside; not a Rimi app receipt, or the format changed")
+    return 1 - np.vstack(pages).astype(np.float32) / 255
+
+
+def cells_at(img, y, shift=0):
+    """The cells of the line at y, each with ACC extra rows on top for accents on capitals."""
+    x = LEFT + shift
+    return img[y:y + ACC + CH, x:x + CW * COLS].reshape(ACC + CH, COLS, CW).transpose(1, 0, 2).reshape(COLS, -1)
+
+
+def fix_zeros(text):
+    """Capital O and zero look exactly the same on the receipt; both are read as 0."""
+    def word(m):
+        w = m[0]
+        if not re.search(r"[^\W\d_]", w):
+            return w  # no letters: a number
+        if not re.search(r"[1-9]", w) and not re.search(r"0[,.%:]|[,.:]0", w):
+            return w.replace("0", "O")
+        # letters and digits mixed, such as 500g, L10 or EE100: zero next to a digit
+        return re.sub(r"(?<![\d,.:])0+(?![\d,.%:])", lambda z: "O" * len(z[0]), w)
+    return re.sub(r"\S+", word, text)
+
+
+def read_lines(img, glyphs):
+    """[(y, text, [(column, cell) for unknown characters])], top to bottom."""
+    chars = [" "] + [key[0] for key in glyphs]  # "z", and "z2", "z3" for other shapes of it
+    shapes = np.stack([np.zeros((ACC + CH) * CW, np.float32)] + [g.reshape(-1) for g in glyphs.values()])
+    body = ACC * CW   # where the line itself starts inside a cell, after the accent rows
+    h = img.shape[0]
+    img = np.where(img < 0.12, 0, img)
+    # y below counts from the top of the accent rows, so y = 0 is ACC rows above the picture
+    img = np.pad(img, ((ACC, CH), (0, CW)))
+    ink = img.sum(1)
+
+    def fit(y, shift):
+        cells = cells_at(img, y, shift)[:, body:]
+        inside = cells.sum()
+        cells = cells[cells.sum(1) > 0]
+        dist = np.abs(cells[:, None, :] - shapes[None, :, body:]).sum(2)
+        return dist.min(1).sum() + ink[y + ACC:y + ACC + CH].sum() - inside
+
+    # Line positions: the set of non-overlapping 12-row strips that leaves the fewest
+    # pixels unexplained, counting both misfit inside strips and ink outside them.
+    # Centred lines aren't on the normal columns, so badly fitting strips try other shifts.
+    best = np.zeros(h + CH + 1)
+    strip = {}
+    for y in range(h - 1, -1, -1):
+        best[y] = ink[y + ACC] + best[y + 1]
+        total = ink[y + ACC:y + ACC + CH].sum()
+        if total < MIN_INK:
+            continue
+        cost, shift = fit(y, 0), 0
+        if cost > 0.2 * total:
+            cost, shift = min([(cost, 0)] + [(fit(y, s) + 1, s) for s in range(-4, 4) if s])
+        cost += 0.5 + best[y + CH]
+        if cost < best[y]:
+            best[y], strip[y] = cost, shift
+    places, y = [], 0
+    while y < h:
+        if y in strip:
+            places.append((y, strip[y]))
+            y += CH
+        else:
+            y += 1
+
+    # Accents on capitals reach into the line above, and descenders (g, j, p) end in the
+    # same rows. So read twice: first with extra ink in those rows counting little, then
+    # exactly, without what the neighbouring lines explain.
+    shared = np.zeros((ACC + CH, CW), bool)
+    shared[:ACC] = shared[-ACC:] = True
+    weight = np.where(shared, 0.3, 1).reshape(-1)
+
+    def classify(cells, extra=1):
+        diff = cells[:, None, :] - shapes[None]
+        dist = np.where(diff > 0, diff * extra, -diff).sum(2)
+        pick = dist.argmin(1)
+        return pick, dist[np.arange(COLS), pick]
+
+    def paint(i, sign):
+        y, shift = places[i]
+        x = LEFT + shift
+        known = np.where((low[i] <= MAX_DIST)[:, None], shapes[pick[i]], 0)
+        rest[y:y + ACC + CH, x:x + CW * COLS] += sign * known.reshape(COLS, ACC + CH, CW).transpose(1, 0, 2).reshape(ACC + CH, -1)
+
+    rest, pick, low, cells = img.copy(), {}, {}, {}
+    for i, (y, shift) in enumerate(places):
+        pick[i], low[i] = classify(cells_at(rest, y, shift).clip(0, 1), weight)
+        paint(i, -1)
+    for i, (y, shift) in enumerate(places):
+        paint(i, +1)
+        c = cells_at(rest, y, shift).clip(0, 1)
+        cells[i] = np.where(c < 0.12, 0, c)
+        cells[i][cells[i][:, ~shared.reshape(-1)].sum(1) < MIN_INK] = 0  # only a neighbour's leftovers
+        pick[i], low[i] = classify(cells[i])
+        paint(i, -1)
+
+    lines = []
+    for i, (y, shift) in enumerate(places):
+        text, unknown = [], []
+        for c in range(COLS):
+            if cells[i][c].sum() < MIN_INK:
+                text.append(" ")
+            elif low[i][c] > MAX_DIST or pick[i][c] == 0:
+                text.append(UNKNOWN)
+                unknown.append((c, cells[i][c].reshape(ACC + CH, CW)))
+            else:
+                text.append(chars[pick[i][c]])
+        text = fix_zeros("".join(text).rstrip())
+        # Logo, QR code and the large-print lines don't use this font: skip them.
+        if text and len(unknown) <= 0.4 * len(text.replace(" ", "")):
+            lines.append((y, text, unknown))
+        if DEBUG is not None:
+            DEBUG.append((y, shift, text, cells[i].reshape(COLS, ACC + CH, CW)))
+    return lines
+
+
+# --- text -> data ------------------------------------------------------------
+
+NUM = r"-?\d+,\d\d"
+PRICE_LINE = re.compile(rf"^(.*?)\s+({NUM})\s+([A-Z])$")
+QTY = re.compile(r"^\s*(\d+,\d{3})\s*([^\s\d.]+)\.?\s+X\s+(\d+,\d\d)(?:/\S+)?$")
+DISCOUNT = re.compile(rf"^\s+Allah\.\s*({NUM})\s+Uus hind\s+({NUM})$")
+
+
+def dec(s):
+    return Decimal(s.replace(",", "."))
+
+
+def parse(lines):
+    """Receipt dict from text lines; anything doubtful goes into its 'problems' list."""
+    problems = []
+    rule = [i for i, t in enumerate(lines) if re.fullmatch(r"-{30,}", t.strip())]
+    client = next((i for i, t in enumerate(lines) if t.startswith("KLIENT")), None)
+    digital = next((i for i, t in enumerate(lines) if "Digitaalne" in t), None)
+    anchor = client if client is not None else digital
+    if anchor is None:
+        raise ReceiptError("this doesn't look like a Rimi receipt (no 'Digitaalne tšekk' line)")
+    if client is None:
+        start, end = digital + 1, next((i for i in rule if i > digital + 1), None)
+    else:
+        start = next((i + 1 for i in rule if i > client), None)
+        end = next((i for i in rule if start is not None and i > start), None)
+    if start is None or end is None:
+        raise ReceiptError("can't find the item list")
+
+    items, name = [], []
+    for t in lines[start:end]:
+        if m := DISCOUNT.match(t):
+            if not items or name:
+                problems.append(f"discount without a product: {t.strip()}")
+                continue
+            it = items[-1]
+            it["discount"] += -dec(m[1])
+            it["total"] = dec(m[2])
+            if it["price"] - it["discount"] != it["total"]:
+                problems.append(f"{it['name']}: {it['price']} - {it['discount']} is not {it['total']}")
+        elif m := PRICE_LINE.match(t):
+            qty, unit, unit_price, first = Decimal(1), "tk", None, m[1]
+            if q := QTY.match(first):
+                qty, unit, unit_price, first = dec(q[1]), q[2], dec(q[3]), ""
+            full = " ".join(filter(None, (*name, first.strip())))
+            name = []
+            price = dec(m[2])
+            if not full:
+                problems.append(f"price without a product name: {t.strip()}")
+            if unit_price is not None and abs(qty * unit_price - price) > Decimal("0.01"):
+                problems.append(f"{full}: {qty} x {unit_price} is not {price}")
+            items.append({"name": full, "quantity": qty, "unit": unit,
+                          "unit_price": unit_price if unit_price is not None else price,
+                          "price": price, "discount": Decimal("0.00"), "total": price, "vat": m[3]})
+        else:
+            name.append(t.strip())
+    if name:
+        problems.append(f"text without a price at the end of the item list: {' '.join(name)}")
+    if not items:
+        problems.append("no items found")
+
+    text = "\n".join(lines)
+
+    def find(pattern):
+        m = re.search(pattern, text, re.M)
+        return m[1] if m else None
+
+    # VAT table: class, rate, gross, net, VAT
+    vat = [{"class": m[0], "rate": dec(m[1]), "gross": dec(m[2]), "net": dec(m[3]), "vat": dec(m[4])}
+           for m in re.findall(rf"^([A-Z])\s+(\d+,\d\d)%\s+({NUM})\s+({NUM})\s+({NUM})$", text, re.M)]
+    total = sum((v["gross"] for v in vat), Decimal(0)) if vat else None
+    got = sum((i["total"] for i in items), Decimal(0))
+    if total is None:
+        problems.append(f"no VAT table found, so the item sum {got} is unchecked")
+    elif got != total:
+        problems.append(f"items add up to {got}, but the receipt total is {total}")
+    for v in vat:
+        s = sum((i["total"] for i in items if i["vat"] == v["class"]), Decimal(0))
+        if s != v["gross"]:
+            problems.append(f"VAT class {v['class']}: items add up to {s}, the receipt says {v['gross']}")
+
+    date, clock = find(r"^KUUPÄEV:\s*(\d\d\.\d\d\.\d{4})"), find(r"KUUPÄEV:.*AEG:\s*(\d\d:\d\d:\d\d)")
+    if date:
+        d, m, y = date.split(".")
+        date = f"{y}-{m}-{d}" + (f"T{clock}" if clock else "")
+    else:
+        problems.append("no date found")
+    head = [re.sub(r"\s+", " ", t.strip()) for t in lines[:digital if digital is not None else anchor]]
+    web = next((i for i, t in enumerate(head) if t.startswith("www.")), len(head))
+    return {"store": head[web - 2] if web >= 2 else None, "address": head[web - 1] if web >= 1 else None,
+            "date": date, "receipt_no": find(r"ARVE NR:\s*(\d+)"), "register": find(r"KASSA:\s*(\d+)"),
+            "total": total if total is not None else got,
+            "saved": sum((i["discount"] for i in items), Decimal(0)),
+            "items": items, "vat": vat, "problems": problems}
+
+
+def read_receipt(pdf, glyphs):
+    lines = read_lines(load_picture(pdf), glyphs)
+    rec = parse([t for _, t, _ in lines])
+    bad = [t.strip() for _, t, u in lines if u]
+    if bad:
+        rec["problems"].append("unknown characters (run with --teach): " + " | ".join(bad))
+    return {"file": str(pdf), **rec}
+
+
+# --- output ------------------------------------------------------------------
+
+def show(rec):
+    print(f"{rec['store']}, {rec['address']} — {(rec['date'] or '?').replace('T', ' ')} — receipt {rec['receipt_no']}")
+    w = max([len(i["name"]) for i in rec["items"]] + [10])
+    for i in rec["items"]:
+        qty = f"{i['quantity'].normalize():f} {i['unit']}"
+        was = f"  (was {i['price']})" if i["discount"] else ""
+        print(f"  {i['name']:<{w}}  {qty:>9}  {i['total']:>7}{was}")
+    print(f"  {'Total':<{w}}  {'':>9}  {rec['total']:>7}  (saved {rec['saved']})")
+
+
+def teach(pdf, glyphs):
+    img, added = load_picture(pdf), 0
+    skipped = []
+    while True:
+        todo = [(t, c, cell) for _, t, u in read_lines(img, glyphs) for c, cell in u
+                if not any(np.abs(cell - s).sum() <= MAX_DIST for s in skipped)]
+        if not todo:
+            break
+        text, col, cell = todo[0]
+        print(f"\n{text}\n{' ' * col}^")
+        for row in cell:
+            print("    " + "".join("██" if v > .5 else "░░" if v > .2 else "  " for v in row))
+        ans = input("Which character is this? (Enter = skip) ").strip()
+        if len(ans) != 1:
+            skipped.append(cell)
+        elif ans in glyphs:
+            print(f"'{ans}' is already known with a different shape; not changed.")
+            skipped.append(cell)
+        else:
+            glyphs[ans] = cell
+            save_glyphs(glyphs)
+            added += 1
+    print(f"\nAdded {added} character(s).")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=__doc__.split("\n", 2)[2],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("pdf", nargs="+", type=pathlib.Path)
+    g = ap.add_mutually_exclusive_group()
+    for o in ("json", "csv", "text", "teach"):
+        g.add_argument(f"--{o}", action="store_true")
+    args = ap.parse_args()
+
+    recs, failed = [], False
+    try:
+        glyphs = load_glyphs()
+    except ReceiptError as e:
+        sys.exit(str(e))
+    for pdf in args.pdf:
+        try:
+            if args.teach:
+                teach(pdf, glyphs)
+                continue
+            if args.text:
+                print("\n".join(t for _, t, _ in read_lines(load_picture(pdf), glyphs)))
+                continue
+            rec = read_receipt(pdf, glyphs)
+        except ReceiptError as e:
+            print(f"{pdf}: {e}", file=sys.stderr)
+            failed = True
+            continue
+        recs.append(rec)
+        for p in rec["problems"]:
+            print(f"{pdf}: {p}", file=sys.stderr)
+            failed = True
+        if not (args.json or args.csv):
+            show(rec)
+    if args.json:
+        print(json.dumps(recs, ensure_ascii=False, indent=1, default=lambda d: float(d)))
+    if args.csv:
+        cols = ["name", "quantity", "unit", "unit_price", "price", "discount", "total", "vat"]
+        w = csv.writer(sys.stdout)
+        w.writerow(["date", "store", "receipt_no", *cols])
+        for r in recs:
+            w.writerows([r["date"], r["store"], r["receipt_no"], *(i[c] for c in cols)] for i in r["items"])
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

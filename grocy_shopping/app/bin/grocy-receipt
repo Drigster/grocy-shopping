@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+"""Add the products on Rimi app receipts to Grocy's stock, with a preview first.
+
+For each receipt it shows what would be added and waits; nothing is written to Grocy
+before you answer "y". Products are recognised by, in order: your earlier choices, the
+Rimi link of a Grocy product, the same name. Anything else is offered as a new product,
+looked up on rimi.ee by its receipt name for its link, group, location, unit, package size
+and nutrition.
+Deposits, packaging and carrier bags are left out.
+
+Usage:
+  grocy-receipt receipt.pdf ...           preview, then add
+  grocy-receipt --dry-run receipt.pdf     preview only
+  grocy-receipt --undo receipt.pdf        take a receipt's purchases out of the stock again
+
+Every purchase gets the note "Rimi <date> receipt <number>". That is how a receipt that
+was already added is recognised, so running the same file twice is safe.
+
+Uses ~/.config/grocy-prices/config.ini; choices are kept in receipt-map.json next to it.
+"""
+import argparse
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import pathlib
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+from collections import Counter
+
+try:
+    import readline  # noqa: F401  (line editing for input())
+except ImportError:
+    pass
+
+BIN = pathlib.Path(__file__).resolve().parent
+TTY = sys.stdout.isatty()
+NEVER = "2999-12-31"  # Grocy's date for "no due date"
+STORE = "Rimi"
+
+
+def load(name):
+    key = name.replace("-", "_")
+    if key not in sys.modules:
+        loader = importlib.machinery.SourceFileLoader(key, str(BIN / name))
+        sys.modules[key] = mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(key, loader))
+        loader.exec_module(mod)
+    return sys.modules[key]
+
+
+shops = load("grocy-prices")
+NET_ERRORS = shops.NET_ERRORS
+receipt = load("rimi-receipt")
+CACHE = pathlib.Path.home() / ".cache/grocy-prices/receipt-lookups.json"
+MAP_FILE = shops.CONFIG.parent / "receipt-map.json"
+
+NOT_STOCK = re.compile(r"pakend|paberkott|kilekott|kandekott|ostukott|\bpant\b|taara", re.I)
+
+# rimi.ee category -> Grocy group, location, unit. First match wins.
+CATEGORIES = [
+    (r"^kulmutatud", "Frozen", "Freezer", "Pack"),
+    (r"/kohukesed", "Kohuke", "Fridge", "Piece"),
+    (r"^piimatooted.*/(joogijogurt|piim|keefir)", "Dairy & eggs", "Fridge", "Bottle"),
+    (r"^piimatooted", "Dairy & eggs", "Fridge", "Pack"),
+    (r"^valmistoit/salatid", "Salads", "Fridge", "Pack"),
+    (r"^valmistoit", "Ready meals", "Fridge", "Pack"),
+    (r"^liha.*/lihapallid-ja-pihvid", "Ready meals", "Fridge", "Pack"),
+    (r"^liha", "Meat & sausages", "Fridge", "Pack"),
+    (r"^joogid/energiajook", "Drinks", "Shelf", "Can"),
+    (r"^joogid", "Drinks", "Shelf", "Bottle"),
+    (r"^kauasailivad.*/maitseained", "Spices", "Shelf", "Jar"),
+    (r"^kauasailivad.*/konserveeritud-koogiviljad", "Jarred goods", "Shelf", "Jar"),
+    (r"^kauasailivad.*/.*konserv", "Canned goods", "Shelf", "Can"),
+    (r"^kauasailivad", "Pantry", "Shelf", "Pack"),
+    (r"^leivad.*/varsked-magusad", "Bread & bakery", "Shelf", "Piece"),
+    (r"^leivad", "Bread & bakery", "Shelf", "Pack"),
+    (r"^maiustused", "Snacks & sweets", "Shelf", "Pack"),
+    (r"^puuviljad[^/]*/(puuviljad|juurviljad[^/]*/tomat)", "Fruit & vegetables", "Shelf", "Pack"),
+    (r"^puuviljad", "Fruit & vegetables", "Fridge", "Pack"),
+]
+# What one unit is in grams or millilitres, for products counted by weight or volume
+MEASURE = {"gram": ("g", 1), "kilogram": ("g", 1000), "milliliter": ("ml", 1), "liter": ("ml", 1000)}
+SIZES = {"g": ("g", 1), "kg": ("g", 1000), "ml": ("ml", 1), "cl": ("ml", 10), "l": ("ml", 1000)}
+
+
+def c(text, code):
+    return f"\033[{code}m{text}\033[0m" if TTY else text
+
+
+bold = lambda t: c(t, "1")
+dim = lambda t: c(t, "2")
+green = lambda t: c(t, "32")
+yellow = lambda t: c(t, "33")
+red = lambda t: c(t, "31")
+
+
+def norm(name):
+    return re.sub(r"[\W_]+", "", name.lower())
+
+
+def num(x):
+    return f"{x:.3f}".rstrip("0").rstrip(".")
+
+
+def api_error(e):
+    if isinstance(e, urllib.error.HTTPError):
+        try:
+            return json.loads(e.read()).get("error_message") or str(e)
+        except (ValueError, AttributeError):
+            pass
+    return str(getattr(e, "reason", None) or e)
+
+
+class Stock:
+    """Grocy's products and lists, plus the calls that change them."""
+
+    def __init__(self, grocy):
+        self.g = grocy
+        self.refresh()
+
+    def refresh(self):
+        get = self.g.get
+        self.products = {int(p["id"]): p for p in get("objects/products")}
+        self.groups = {int(x["id"]): x["name"] for x in get("objects/product_groups")}
+        self.locations = {int(x["id"]): x["name"] for x in get("objects/locations")}
+        self.units = {int(x["id"]): x["name"] for x in get("objects/quantity_units")}
+        self.by_rimi, self.by_name = {}, {}
+        for pid, p in self.products.items():
+            if str(p.get("active", 1)) != "1":
+                continue
+            self.by_name.setdefault(norm(p["name"]), pid)
+            if m := re.search(r"/p/(\d+)", (p.get("userfields") or {}).get("rimi_link") or ""):
+                self.by_rimi.setdefault(m[1], pid)
+
+    def post(self, path, body=None):
+        return self.g.post(path, body)
+
+    def purchases(self, note):
+        q = urllib.parse.urlencode([("query[]", f"note={note}"), ("query[]", "transaction_type=purchase"),
+                                    ("query[]", "undone=0")])
+        return [r for r in self.g.get(f"objects/stock_log?{q}") if r.get("note") == note]
+
+    def touched(self, purchase):
+        """Was this stock entry used, opened, moved or edited after the purchase?"""
+        q = urllib.parse.urlencode([("query[]", f"stock_id={purchase['stock_id']}"), ("query[]", "undone=0")])
+        return any(int(r["id"]) > int(purchase["id"]) and r["stock_id"] == purchase["stock_id"]
+                   for r in self.g.get(f"objects/stock_log?{q}"))
+
+    def store_id(self):
+        for s in self.g.get("objects/shopping_locations"):
+            if s["name"].lower() == STORE.lower():
+                return int(s["id"])
+        return int(self.post("objects/shopping_locations", {"name": STORE})["created_object_id"])
+
+
+def ident(table, name):
+    return next((i for i, n in table.items() if n.lower() == (name or "").lower()), None)
+
+
+# --- what each receipt line means --------------------------------------------
+
+class Choices:
+    """Remembered decisions: receipt name -> Grocy product, or never import."""
+
+    def __init__(self):
+        try:
+            self.data = json.loads(MAP_FILE.read_text())
+        except FileNotFoundError:
+            self.data = {}
+        except ValueError as e:
+            sys.exit(f"{MAP_FILE} is damaged ({e}); fix or remove it")
+
+    def get(self, name):
+        return self.data.get(norm(name)) or {}
+
+    def set(self, name, **value):
+        self.data[norm(name)] = {"name": name, **value}
+        MAP_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = MAP_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+        tmp.replace(MAP_FILE)
+
+
+class Line:
+    def __init__(self, item):
+        self.name, self.unit = item["name"], item["unit"]
+        self.qty, self.total = float(item["quantity"]), float(item["total"])
+        self.vat_free = False
+        self.pid = None         # existing Grocy product
+        self.new = None         # or a new one: name, group, location, unit (ids), link, guess
+        self.skip = None        # reason for leaving it out
+        self.per_piece = None   # stock units per piece, when set by hand
+        self.override = None    # amount in stock units, when set by hand
+        self.due = None         # due date set by hand, NEVER for none; None = the product's default
+        self.done = False       # already in Grocy from this receipt
+
+    def stock_unit(self, st):
+        return st.units.get(self.new["unit"] if self.new else int(st.products[self.pid]["qu_id_stock"]), "?")
+
+    def facts(self, st):
+        """(package size as a conversion, kcal per stock unit) for a new product"""
+        conversion, kcal = shops.plan(self.stock_unit(st), self.new["size"], self.new["nutrition"], self.per_piece or 1)
+        if self.unit in SIZES or (conversion and ident(st.units, conversion[0]) is None):
+            conversion = None  # sold loose, so there is no package; or Grocy lacks the unit
+        return conversion, kcal
+
+    def amount(self, st):
+        """Amount in the product's stock unit, or None if it can't be worked out."""
+        if self.override:
+            return self.override
+        measure = MEASURE.get(self.stock_unit(st).lower())
+        if self.unit in SIZES:  # sold by weight
+            kind, size = SIZES[self.unit]
+            return round(self.qty * size / measure[1], 4) if measure and measure[0] == kind else None
+        if self.per_piece:
+            return round(self.qty * self.per_piece, 4)
+        if not measure:
+            return self.qty
+        # counted on the receipt but measured in Grocy: use the size in the name, such as 500g
+        if m := re.findall(r"(\d+(?:[.,]\d+)?)\s*(kg|g|ml|cl|l)\b", self.name, re.I):
+            size, (kind, factor) = float(m[-1][0].replace(",", ".")), SIZES[m[-1][1].lower()]
+            if kind == measure[0]:
+                return round(self.qty * size * factor / measure[1], 4)
+        return None
+
+
+def lookup(name):
+    """(exact product on rimi.ee or None, its or a similar product's category)
+
+    Kept for two weeks, so previewing and then importing doesn't search everything twice."""
+    try:
+        cache = json.loads(CACHE.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    now = time.time()
+    cache = {k: v for k, v in cache.items() if now - v["time"] < 14 * 86400}
+    hit = cache.get(norm(name))
+    if not hit:
+        exact, category = search_rimi(name)
+        hit = {"time": now, "exact": exact and {"id": exact["id"], "url": exact["url"]}, "category": category}
+        cache[norm(name)] = hit
+        CACHE.parent.mkdir(parents=True, exist_ok=True)
+        CACHE.write_text(json.dumps(cache, ensure_ascii=False, indent=1) + "\n")
+    return hit["exact"], hit["category"]
+
+
+def search_rimi(name):
+    hits = [h for h in shops.rimi_search(name) if h.get("url")]
+    exact = next((h for h in hits if norm(h["name"] or "") == norm(name)), None)
+    near = exact
+    if not near:
+        words = {w[:5] for w in re.findall(r"[^\W\d_]{4,}", name.lower())}
+        first = re.findall(r"[^\W\d_]{4,}", name.lower())[:1]
+        if first:
+            hits += [h for h in shops.rimi_search(first[0]) if h.get("url")]
+        scored = [(sum(w in (h["name"] or "").lower() for w in words)
+                   + 2 * bool(first and first[0][:7] in (h["name"] or "").lower()), h) for h in hits]
+        best = max(scored, key=lambda s: s[0], default=(0, None))
+        near = best[1] if best[0] >= 2 else None
+    return exact, near["url"].split("/tooted/")[1] if near else None
+
+
+def resolve(line, st, choices):
+    known = choices.get(line.name)
+    if known.get("skip"):
+        line.skip = "you chose never"
+        return
+    line.per_piece = known.get("per_piece")
+    pid = known.get("product_id")
+    if pid in st.products and str(st.products[pid].get("active", 1)) == "1":
+        line.pid = pid
+        return
+    if not known and (line.vat_free or NOT_STOCK.search(line.name)):
+        line.skip = "deposit or packaging"
+        return
+    identify(line, st)
+
+
+def identify(line, st):
+    if pid := st.by_name.get(norm(line.name)):
+        line.pid = pid
+        return
+    print(dim(f"  looking up {line.name[:60]:<60}"), end="\r" if TTY else "\n", flush=True)
+    exact = category = None
+    try:
+        exact, category = lookup(line.name)
+    except (*NET_ERRORS, ValueError, KeyError, TypeError) as e:
+        print(yellow(f"  rimi.ee lookup failed for {line.name}: {api_error(e)}"))
+    if exact and (pid := st.by_rimi.get(exact["id"])):
+        line.pid = pid
+        return
+    group, location, unit = next((r[1:] for r in CATEGORIES if category and re.search(r[0], category)),
+                                 (None, "Shelf", "Pack"))
+    if line.unit in SIZES:
+        unit = "Kilogram"
+    line.new = {"name": line.name, "group": ident(st.groups, group),
+                "location": ident(st.locations, location) or next(iter(st.locations), None),
+                "unit": ident(st.units, unit) or next(iter(st.units), None),
+                "link": exact["url"] if exact else None, "guess": exact is None,
+                "size": shops.size_from_name(line.name), "nutrition": {}}
+    if exact:
+        try:  # the product page has the size, nutrition and today's price together
+            if page := shops.rimi_page(exact["url"], max_age=86400):
+                line.new.update(size=page["size"] or line.new["size"], nutrition=page["nutrition"], page=page)
+        except (*NET_ERRORS, ValueError) as e:
+            print(yellow(f"  no size or nutrition for {line.name}: {api_error(e)}"))
+
+
+def build(rec, st, choices):
+    free = {v["class"] for v in rec["vat"] if v["rate"] == 0}
+    lines = {}
+    for item in rec["items"]:
+        key = (norm(item["name"]), item["unit"])
+        if key in lines:  # the same product scanned twice
+            lines[key].qty += float(item["quantity"])
+            lines[key].total += float(item["total"])
+        else:
+            lines[key] = Line(item)
+            lines[key].vat_free = item["vat"] in free
+    lines = list(lines.values())
+    for line in lines:
+        resolve(line, st, choices)
+    if TTY:
+        print(" " * 78, end="\r")
+    return lines
+
+
+def mark_done(lines, st, note):
+    """Flag lines that Grocy already has from this receipt. Returns the purchases found."""
+    rows = st.purchases(note)
+    left = Counter(int(r["product_id"]) for r in rows)
+    for line in lines:
+        line.done = bool(line.pid and not line.skip and left[line.pid] > 0)
+        if line.done:
+            left[line.pid] -= 1
+    return rows
+
+
+def due_date(line, st, bought):
+    if line.due:
+        return line.due
+    days = int(st.products[line.pid].get("default_best_before_days") or 0) if line.pid else 0
+    return (dt.date.fromisoformat(bought) + dt.timedelta(days=days)).isoformat() if days > 0 else NEVER
+
+
+def parse_due(text, bought):
+    """'2026-12-28', '28.12.2026', '28.12.26' or '28.12' (the first one after buying) -> ISO date, '-' -> NEVER"""
+    text, start = text.strip(), dt.date.fromisoformat(bought)
+    if text == "-":
+        return NEVER
+    if m := re.fullmatch(r"(\d{4})-(\d\d?)-(\d\d?)", text):
+        year, month, day = map(int, m.groups())
+    elif m := re.fullmatch(r"(\d\d?)\.(\d\d?)(?:\.(\d{4}|\d\d)?)?", text):
+        day, month, year = int(m[1]), int(m[2]), int(m[3] or 0)
+        year = year + 2000 if 0 < year < 100 else year or start.year + ((month, day) < (start.month, start.day))
+    else:
+        raise ValueError("That isn't a date.")
+    try:
+        due = dt.date(year, month, day)
+    except ValueError:
+        raise ValueError("That date doesn't exist.") from None
+    if due < start:
+        raise ValueError("The due date is before the day it was bought.")
+    if due.year > start.year + 50:
+        raise ValueError("The due date is too far away. Check the year.")
+    return due.isoformat()
+
+
+# --- preview and editing -----------------------------------------------------
+
+def todo(lines):
+    return [x for x in lines if not x.skip and not x.done]
+
+
+def preview(rec, lines, st):
+    print(f"\n{bold(rec['store'])}, {rec['date'].replace('T', ' ')}, receipt {rec['receipt_no']}, €{rec['total']}")
+    width = max([len(x.new["name"] if x.new else st.products[x.pid]["name"]) for x in lines if x.new or x.pid] + [10])
+    width = min(width, 52)
+    for i, x in enumerate(lines, 1):
+        if x.skip:
+            print(dim(f"{i:>3}  skip   {x.name}  ({x.skip})"))
+            continue
+        p = x.new or st.products[x.pid]
+        loc = st.locations.get(int(p["location"] if x.new else p["location_id"] or 0), "-")
+        grp = st.groups.get(int((p["group"] if x.new else p["product_group_id"]) or 0), "no group")
+        amount = x.amount(st)
+        unit = x.stock_unit(st)
+        if x.done:
+            tag = dim("added")
+        else:
+            tag = yellow("NEW  ") if x.new else green("stock")
+        if amount:
+            what = f"{num(amount):>6} {unit:<9} €{x.total / amount:>6.2f}"
+        else:
+            what = red(f"{'?':>6} {unit:<9} €{x.total:>6.2f}")
+        due = NEVER if x.done else due_date(x, st, rec["date"][:10])
+        hint = "" if due == NEVER else f"  due {dt.date.fromisoformat(due):%d.%m.%Y}"
+        if x.new:
+            about = shops.describe(x.facts(st)[0], x.new["nutrition"])
+            hint += dim(f"  [{about}]") if about else ""
+            if x.new["guess"]:
+                hint += yellow("  not found on rimi.ee: check group and location")
+        print(f"{i:>3}  {tag}  {p['name'][:width]:<{width}} {what}  {dim(loc + ', ' + grp)}{hint}")
+        if x.pid and norm(p["name"]) != norm(x.name):
+            print(dim(f"            receipt: {x.name}"))
+        if not amount and not x.done:
+            print(red(f"            receipt says {num(x.qty)} {x.unit}: give the amount with  n {i} <{unit.lower()}s>"))
+    act = todo(lines)
+    print(f"  {len(act)} to add (€{sum(x.total for x in act):.2f}), {sum(1 for x in act if x.new)} of them new products, "
+          f"{sum(1 for x in lines if x.skip)} skipped"
+          + (f", {sum(1 for x in lines if x.done)} already in Grocy" if any(x.done for x in lines) else ""))
+
+
+HELP = """  y        add these to Grocy          q        stop, add nothing
+  p        only save the products, add nothing to the stock
+  s 3 5    leave out this time         x 3      never import this product
+  a 3      put a skipped one back      m 3      match to an existing Grocy product
+  e 3      edit a new product          n 3 2    set the amount (in Grocy's unit)
+  d 3 28.12  set the due date  (d 3 -  for no due date)"""
+
+
+def choose(prompt, table, current):
+    """Pick from an id -> name table by typing the start of a name; Enter keeps the current one."""
+    while True:
+        ans = input(f"    {prompt} [{table.get(current, 'none')}] ").strip().lower()
+        if not ans:
+            return current
+        hits = [i for i, n in table.items() if n.lower() == ans] or [i for i, n in table.items() if n.lower().startswith(ans)]
+        if len(hits) == 1:
+            return hits[0]
+        print(dim("    choose one of: " + ", ".join(table.values())))
+
+
+def edit(line, st):
+    n = line.new
+    while True:
+        name = input(f"    Name [{n['name']}] ").strip() or n["name"]
+        if norm(name) not in {norm(p["name"]) for p in st.products.values()}:
+            break
+        print(yellow("    Grocy already has a product with that name; use m to match to it"))
+    n["name"] = name
+    n["group"] = choose("Group", st.groups, n["group"])
+    n["location"] = choose("Location", st.locations, n["location"])
+    unit = choose("Unit", st.units, n["unit"])
+    if unit != n["unit"]:
+        line.override = line.per_piece = None
+    n["unit"], n["guess"] = unit, False
+
+
+def match(line, st):
+    query = ""
+    active = [p for p in st.products.values() if str(p.get("active", 1)) == "1"]
+    keys = {w[:4] for w in re.findall(r"[^\W\d_]{3,}", line.name.lower())}
+    while True:
+        if query:
+            found = [p for p in active if query.lower() in p["name"].lower()]
+        else:
+            found = [p for s, p in sorted(((sum(k in p["name"].lower() for k in keys), p) for p in active),
+                                          key=lambda t: -t[0]) if s]
+        for i, p in enumerate(found[:12], 1):
+            print(f"    {bold(str(i))}) {p['name']}  {dim(st.units.get(int(p['qu_id_stock']), ''))}")
+        if not found:
+            print(dim("    nothing found"))
+        ans = input("    number, or text to search (Enter = cancel) › ").strip()
+        if not ans:
+            return
+        if ans.isdigit() and 1 <= int(ans) <= min(len(found), 12):
+            line.pid, line.new, line.skip = int(found[int(ans) - 1]["id"]), None, None
+            line.override = line.per_piece = None
+            return
+        query = ans
+
+
+def ask(rec, lines, st, choices, note):
+    """Edit loop. "stock" = add, "products" = only save the products, None = leave this receipt."""
+    while True:
+        preview(rec, lines, st)
+        if not todo(lines) and not any(x.skip for x in lines):
+            print("  Nothing left to add.")
+            return None
+        print(dim(HELP))
+        while True:
+            words = input("› ").split()
+            cmd = words[0].lower() if words else ""
+            if cmd in ("q", "quit", "no"):
+                return None
+            if cmd in ("y", "yes", "p"):
+                if not todo(lines):
+                    return None
+                missing = [str(i) for i, x in enumerate(lines, 1) if not x.skip and not x.done and not x.amount(st)]
+                if missing and cmd != "p":
+                    print(red(f"  No amount yet for {', '.join(missing)}: use n, or leave it out with s"))
+                    continue
+                names = Counter(norm(x.new["name"]) for x in todo(lines) if x.new)
+                if twice := [n for n, k in names.items() if k > 1]:
+                    print(red(f"  Two new products have the same name: {', '.join(twice)}"))
+                    continue
+                return "products" if cmd == "p" else "stock"
+            nums = words[1:2] if cmd in ("n", "d") else words[1:]
+            if cmd not in ("s", "x", "a", "m", "e", "n", "d") or not nums or not all(
+                    w.isdigit() and 1 <= int(w) <= len(lines) for w in nums):
+                print(dim(HELP))
+                continue
+            picked = [lines[int(w) - 1] for w in nums]
+            if any(x.done for x in picked):
+                print(yellow("  That one is already in Grocy"))
+                continue
+            if cmd in ("s", "x"):
+                for x in picked:
+                    x.skip = "this time" if cmd == "s" else "you chose never"
+                    if cmd == "x":
+                        choices.set(x.name, skip=True)
+            elif cmd == "a":
+                for x in picked:
+                    x.skip = None
+                    if choices.get(x.name).get("skip"):
+                        choices.data.pop(norm(x.name))
+                        choices.set(x.name)
+                    if not x.pid and not x.new:
+                        identify(x, st)
+            elif cmd == "m":
+                match(picked[0], st)
+            elif cmd == "e":
+                if picked[0].skip or not picked[0].new:
+                    print(yellow("  Only new products can be edited here"))
+                    continue
+                edit(picked[0], st)
+            elif cmd == "d":
+                if picked[0].skip:
+                    print(yellow("  That one is skipped; put it back with a"))
+                    continue
+                try:
+                    picked[0].due = parse_due(words[2], rec["date"][:10])
+                except IndexError:
+                    print(dim("  for example: d 3 28.12"))
+                    continue
+                except ValueError as e:
+                    print(red(f"  {e}"))
+                    continue
+            elif cmd == "n":
+                try:
+                    amount = float(words[2].replace(",", "."))
+                    if not 0 < amount < 1e6:
+                        raise ValueError
+                except (IndexError, ValueError):
+                    print(dim("  for example: n 3 2"))
+                    continue
+                x = picked[0]
+                if x.skip:
+                    print(yellow("  That one is skipped; put it back with a"))
+                    continue
+                if x.unit in SIZES:
+                    x.override = amount
+                else:
+                    x.per_piece = amount / x.qty
+            mark_done(lines, st, note)
+            break
+
+
+# --- writing to Grocy --------------------------------------------------------
+
+def add(rec, lines, st, choices, note, stock=True):
+    """Create new products and add the purchases; without stock only the products. Returns how many."""
+    store, bought = st.store_id(), rec["date"][:10]
+    count, fields_ready = 0, False
+    for x in todo(lines):
+        amount, created = x.amount(st), bool(x.new)
+        if x.new:
+            n = x.new
+            conversion, kcal = x.facts(st)
+            body = {"name": n["name"], "product_group_id": n["group"], "location_id": n["location"],
+                    "shopping_location_id": store, "treat_opened_as_out_of_stock": 0, "calories": kcal or 0,
+                    **{f"qu_id_{k}": n["unit"] for k in ("purchase", "stock", "consume", "price")}}
+            x.pid = int(st.post("objects/products", body)["created_object_id"])
+            st.products[x.pid] = {**body, "id": x.pid, "active": 1, "qu_id_stock": n["unit"]}
+            x.new = None
+            # remember at once, so a retry after an error doesn't create it again
+            choices.set(x.name, product_id=x.pid, **({"per_piece": x.per_piece} if x.per_piece else {}))
+            fields = {f: f"{v:g}" for f, v in n["nutrition"].items()}
+            if n["nutrition"] and not fields_ready:
+                shops.ensure_fields(st.g)
+                fields_ready = True
+            if n["link"]:
+                fields["rimi_link"] = n["link"]
+            if n.get("page"):
+                fields.update(shops.SHOPS["rimi"].values(n["page"], f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}"))
+            if fields:
+                st.g.put(f"userfields/products/{x.pid}", fields)
+            if conversion:
+                shops.add_conversion(st.g, x.pid, n["unit"], ident(st.units, conversion[0]), conversion[1])
+        else:
+            choices.set(x.name, product_id=x.pid, **({"per_piece": x.per_piece} if x.per_piece else {}))
+        if not stock:
+            if created:
+                count += 1
+                print(green("  saved ") + st.products[x.pid]["name"])
+            continue
+        st.post(f"stock/products/{x.pid}/add", {
+            "amount": amount, "price": round(x.total / amount, 4), "transaction_type": "purchase",
+            "purchased_date": bought, "best_before_date": due_date(x, st, bought),
+            "location_id": st.products[x.pid]["location_id"], "shopping_location_id": store, "note": note})
+        x.done = True
+        count += 1
+        print(green("  added ") + f"{num(amount)} {x.stock_unit(st)}  {st.products[x.pid]['name']}")
+    return count
+
+
+def undo(st, note):
+    rows = st.purchases(note)
+    if not rows:
+        print("  Grocy has no purchases from this receipt.")
+        return True
+    # Grocy itself would undo a purchase even if some of it was used since, which leaves a
+    # consumption without a purchase in the history. Keep those.
+    used = [r for r in rows if st.touched(r)]
+    rows = [r for r in rows if r not in used]
+    for r, keep in [(r, False) for r in rows] + [(r, True) for r in used]:
+        name = st.products.get(int(r["product_id"]), {}).get("name", f"product {r['product_id']}")
+        print(f"    {num(float(r['amount']))} x {name}" + (yellow("  stays: used or changed since") if keep else ""))
+    if not rows:
+        print("  Nothing that can be undone.")
+        return True
+    if input(f"  Take these {len(rows)} purchases out of the stock? [y/N] ").strip().lower() not in ("y", "yes"):
+        return True
+    ok = True
+    for tid in dict.fromkeys(r["transaction_id"] for r in rows):
+        try:
+            st.post(f"stock/transactions/{tid}/undo")
+        except urllib.error.HTTPError as e:
+            names = [st.products.get(int(r["product_id"]), {}).get("name") for r in rows if r["transaction_id"] == tid]
+            print(red(f"  not undone: {', '.join(map(str, names))}: {api_error(e)}"))
+            ok = False
+    print("  Done. Products created by the import stay in Grocy.")
+    return ok
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=__doc__.split("\n", 2)[2],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("pdf", nargs="+", type=pathlib.Path)
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--dry-run", action="store_true", help="show the preview and stop")
+    g.add_argument("--undo", action="store_true", help="take a receipt's purchases out of the stock")
+    args = ap.parse_args()
+
+    recs, failed = [], False
+    try:
+        glyphs = receipt.load_glyphs()
+    except receipt.ReceiptError as e:
+        sys.exit(str(e))
+    for pdf in args.pdf:
+        try:
+            rec = receipt.read_receipt(pdf, glyphs)
+        except receipt.ReceiptError as e:
+            rec = {"problems": [str(e)]}
+        if not rec["problems"] and not rec.get("receipt_no"):
+            rec["problems"].append("no receipt number found")
+        if rec["problems"]:
+            failed = True
+            print(red(f"{pdf}: not imported, because the receipt couldn't be read reliably:"), file=sys.stderr)
+            for p in rec["problems"]:
+                print(f"  {p}", file=sys.stderr)
+        elif not any(r["receipt_no"] == rec["receipt_no"] and r["date"] == rec["date"] for r in recs):
+            recs.append(rec)
+    recs.sort(key=lambda r: r["date"])
+
+    choices, added = Choices(), 0
+    try:
+        st = Stock(shops.connect())
+        for rec in recs:
+            note = f"Rimi {rec['date'][:10]} receipt {rec['receipt_no']}"
+            if args.undo:
+                print(bold(note))
+                failed |= not undo(st, note)
+                continue
+            lines = build(rec, st, choices)
+            mark_done(lines, st, note)
+            if args.dry_run:
+                preview(rec, lines, st)
+                continue
+            if any(x.done for x in lines) and not todo(lines):
+                print(f"\n{note}: already in Grocy, skipping.")
+                continue
+            if how := ask(rec, lines, st, choices, note):
+                count = add(rec, lines, st, choices, note, stock=how == "stock")
+                if how == "stock":
+                    added += count
+                else:
+                    print(f"  {count} new products saved, nothing added to the stock.")
+                st.refresh()
+            else:
+                print("  Nothing added from this receipt.")
+    except NET_ERRORS as e:
+        print(red(f"\nGrocy: {api_error(e)}"), file=sys.stderr)
+        print("Run the same command again to continue; what was already added is recognised.", file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        print("\nStopped.")
+        return 1
+    if added:
+        print(f"\nAdded {added} purchases. New products still need a Selver match: run grocy-match.")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shopping</title>
+<style>
+:root{--bg:#f4f5f2;--card:#fff;--ink:#1d231f;--soft:#5f6a63;--line:#dde1db;--accent:#1f6f4a;--on-accent:#fff;
+--new:#8a5a00;--new-bg:#fbf0d6;--ok-bg:#e0f0e6;--bad:#a8321f;--bad-bg:#fae6e1;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#141815;--card:#1e2420;--ink:#e6ebe7;--soft:#9ba79f;--line:#333b36;
+--accent:#7cc9a0;--on-accent:#0f2319;--new:#efc163;--new-bg:#3a2f14;--ok-bg:#1d3a2a;--bad:#f3a08f;--bad-bg:#42221b;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:760px;margin:0 auto;padding:12px 14px 120px}
+nav{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line)}
+nav div{max-width:760px;margin:0 auto;display:flex;gap:4px;padding:0 14px}
+nav button{border:0;background:none;color:var(--soft);padding:14px 12px;font:inherit;font-weight:600;border-bottom:3px solid transparent;border-radius:0}
+nav button[aria-current=page]{color:var(--ink);border-color:var(--accent)}
+h1{font-size:1.25rem;margin:14px 0 2px}h2{font-size:1rem;margin:22px 0 8px}
+p{margin:6px 0}.soft{color:var(--soft)}.small{font-size:.875rem}.num{font-variant-numeric:tabular-nums}
+button,.button{font:inherit;min-height:44px;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;text-align:center}
+button:disabled{opacity:.5;cursor:default}
+button.main,.button.main{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:600}
+button.plain{border-color:transparent;background:none;color:var(--accent);padding-inline:6px}
+button:focus-visible,.button:focus-within,input:focus-visible,select:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;margin:8px 0}
+.row{display:block;width:100%;text-align:left;border:0;background:none;padding:12px 14px;border-radius:10px;min-height:0}
+.top{display:flex;gap:10px;justify-content:space-between;align-items:baseline}
+.top>:first-child{min-width:0;overflow-wrap:anywhere;font-weight:600}.top>:last-child{white-space:nowrap}
+.tag{font-size:.78rem;font-weight:600;padding:2px 8px;border-radius:6px;white-space:nowrap;margin-right:6px}
+.tag.new{background:var(--new-bg);color:var(--new)}.tag.ok{background:var(--ok-bg);color:var(--accent)}
+.tag.bad{background:var(--bad-bg);color:var(--bad)}.tag.off{background:var(--line);color:var(--soft)}
+.off .top>:first-child{font-weight:400;color:var(--soft)}
+.open{padding:2px 14px 14px;border-top:1px solid var(--line)}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.note{padding:10px 14px;border-radius:8px;margin:10px 0;background:var(--ok-bg);overflow-wrap:anywhere}.note.bad{background:var(--bad-bg);color:var(--bad)}.note.warn{background:var(--new-bg);color:var(--new)}
+label{display:block;margin:10px 0 4px;font-size:.875rem;color:var(--soft)}
+input,select{font:inherit;width:100%;min-height:44px;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px;min-height:0;padding:0}
+.bar{position:fixed;inset:auto 0 0;background:var(--card);border-top:1px solid var(--line);padding:10px 14px calc(10px + env(safe-area-inset-bottom))}
+.bar div{max-width:732px;margin:0 auto;display:flex;justify-content:space-between;align-items:center;gap:12px}
+.bar .buttons{display:flex;gap:8px}@media (max-width:480px){.bar div{flex-direction:column;align-items:stretch;gap:8px}.buttons button{flex:1}}
+.pic{overflow:auto;border:1px solid var(--line);border-radius:8px;background:#fff;margin:10px 0}.pic.small{height:200px}.page{position:relative}.page img{display:block;width:100%}
+.spot{position:absolute;outline:3px solid #d4351c;outline-offset:2px;border-radius:2px}
+.drop{border:2px dashed var(--line);border-radius:10px;padding:18px;text-align:center;margin:14px 0}.drop.over{border-color:var(--accent)}
+.due{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;padding:10px 14px}.due label{flex:1 1 220px;margin:0;font-size:1rem;color:var(--ink);overflow-wrap:anywhere}.due input{flex:0 0 170px;width:170px}
+.filters{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.filters button[aria-pressed=true]{border-color:var(--accent);color:var(--accent);font-weight:600}
+pre{overflow-x:auto;font-size:.8rem;margin:8px 0}
+</style>
+</head>
+<body>
+<nav><div><button id="t-receipts">Receipts</button><button id="t-products">Products</button></div></nav>
+<main id="main"></main>
+<div id="bar"></div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const h = (tag, props, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k in e && k !== "list") e[k] = v; else e.setAttribute(k, v);
+  }
+  e.append(...kids.flat(9).filter(k => k != null && k !== false && k !== ""));
+  return e;
+};
+const euro = v => "€" + Number(v).toFixed(2);
+const num = v => String(Math.round(v * 1000) / 1000);
+const day = d => new Date(d).toLocaleDateString(undefined, {day: "numeric", month: "long", year: "numeric"});
+const shortDay = d => new Date(d).toLocaleDateString(undefined, {day: "numeric", month: "short", year: "numeric", timeZone: "UTC"}).replace(/ /g, "\u00a0");
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + "s"}`;
+
+let view = {tab: "receipts", receipt: null}, state = null, receipt = null, products = null;
+let open = null, panel = null, flash = null, filter = "todo", search = "", sure = null, typed = {}, timer = null, busy = false;
+
+async function api(method, path, body) {
+  let r;
+  try {
+    r = await fetch("api/" + path, {method, body: body instanceof Blob ? body : body && JSON.stringify(body)});
+  } catch { throw new Error("No connection to Home Assistant."); }
+  let d = {};
+  try { d = await r.json(); } catch { throw new Error(`Home Assistant answered with an error (${r.status}).`); }
+  if (!r.ok) throw new Error(d.error || `Error ${r.status}`);
+  return d;
+}
+// Runs an action once, shows what went wrong, then redraws.
+async function act(f) {
+  if (busy) return;
+  busy = true; flash = null; document.body.style.cursor = "progress";
+  document.querySelectorAll("main button, #bar button").forEach(b => b.disabled = true);
+  try { await f(); } catch (e) { flash = {bad: true, text: e.message}; }
+  busy = false; document.body.style.cursor = "";
+  draw(); if (flash) window.scrollTo({top: 0, behavior: "smooth"});
+}
+async function load() {
+  clearTimeout(timer);
+  if (document.hidden) return;  // what nobody looks at becomes a notification; coming back loads again
+  const at = view;
+  let wait = 20000;
+  try {
+    const s = await api("GET", "state");
+    const r = at.receipt ? await api("GET", "receipts/" + at.receipt) : null;
+    const p = at.tab === "products" && (!products || state?.prices.running !== s.prices.running) ? await api("GET", "products") : products;
+    if (at !== view) return;
+    // don't redraw under someone's fingers unless something changed
+    const changed = JSON.stringify([s, r, p]) !== JSON.stringify([state, receipt, products]);
+    state = s; receipt = r; products = p;
+    if (changed && !busy && !panel) draw();
+    if (s.prices.running || s.receipts.some(x => ["reading", "matching", "adding"].includes(x.status))) wait = 1500;
+  } catch (e) {
+    if (at === view && !busy) { flash = {bad: true, text: e.message}; draw(); }
+  }
+  clearTimeout(timer); timer = setTimeout(load, wait);
+}
+function go(tab, id) {
+  view = {tab, receipt: id || null}; receipt = null; open = panel = flash = null;
+  if (tab === "products") products = null;
+  draw(); window.scrollTo(0, 0); load();
+}
+function draw() {
+  for (const t of ["receipts", "products"]) view.tab === t ? $("t-" + t).setAttribute("aria-current", "page") : $("t-" + t).removeAttribute("aria-current");
+  $("bar").replaceChildren();
+  const top = [flash && h("div", {className: "note" + (flash.bad ? " bad" : ""), role: "status"}, flash.text),
+    state && !state.configured && h("div", {className: "note warn"}, "Add your Grocy API key on this app's Configuration tab in Home Assistant, then restart it.")];
+  const body = !state ? [h("p", {className: "soft"}, "Loading…")] : view.receipt ? drawReceipt() : view.tab === "products" ? drawProducts() : drawReceipts();
+  $("main").replaceChildren(...[...top, ...body].flat(9).filter(Boolean));
+}
+
+// --- receipts list
+async function upload(files) {
+  const bad = [];
+  let last;
+  for (const f of files) {
+    try { last = await api("POST", "receipts", f); } catch (e) { bad.push(`${f.name}: ${e.message}`); }
+  }
+  if (bad.length) throw new Error(bad.join(" "));
+  if (files.length === 1 && last) go("receipts", last.id); else await load();
+}
+const STATUS = {reading: ["off", "Reading"], matching: ["off", "Finding products"], adding: ["off", "Adding"], unknown: ["new", "Needs a letter"],
+  failed: ["bad", "Problem"], ready: ["new", "To review"], added: ["ok", "In stock"], products: ["ok", "Products only"]};
+function drawReceipts() {
+  const pick = h("input", {type: "file", accept: "application/pdf,.pdf", multiple: true, onchange: e => { const f = [...e.target.files]; if (f.length) act(() => upload(f)); }});
+  const drop = h("div", {className: "drop",
+    ondragover: e => { e.preventDefault(); drop.classList.add("over"); }, ondragleave: () => drop.classList.remove("over"),
+    ondrop: e => { e.preventDefault(); drop.classList.remove("over"); const f = [...e.dataTransfer.files]; if (f.length) act(() => upload(f)); }},
+    h("label", {className: "button main", style: "margin:0;font-size:1rem;color:var(--on-accent)"}, "Add a receipt", pick),
+    h("p", {className: "soft small"}, "The PDF from the Rimi app. Nothing goes into Grocy before you confirm it. You can add the items to the stock, or only save the products."));
+  return [drop, state.receipts.map(r => {
+    const [cls, label] = STATUS[r.status];
+    return h("div", {className: "card"}, h("button", {className: "row", onclick: () => go("receipts", r.id)},
+      h("div", {className: "top"}, h("span", {}, r.date ? day(r.date) : "New receipt"), h("span", {className: "num"}, r.total != null ? euro(r.total) : "")),
+      h("div", {className: "soft small"}, h("span", {className: "tag " + cls}, label), r.progress || r.store || "")));
+  })];
+}
+
+// --- one receipt
+function drawReceipt() {
+  const back = h("button", {className: "plain", onclick: () => go("receipts")}, "‹ All receipts");
+  const r = receipt;
+  if (!r) return [back, h("p", {className: "soft"}, "Loading…")];
+  const post = (path, body) => act(async () => { const d = await api("POST", `receipts/${r.id}/${path}`, body); if (d.message) flash = {text: d.message}; open = panel = null; await load(); });
+  const remove = h("button", {onclick: () => { if (panel === "remove") act(async () => { await api("DELETE", "receipts/" + r.id); go("receipts"); }); else { panel = "remove"; draw(); } }},
+    panel === "remove" ? "Tap again to remove" : "Remove from this list");
+  const out = [back, h("h1", {}, r.date ? day(r.date) : "New receipt"),
+    r.store && h("p", {className: "soft small"}, `${r.store}, receipt ${r.receipt_no}, ${euro(r.total)}`),
+    r.message && h("div", {className: "note bad"}, r.message)];
+  if (["reading", "matching", "adding"].includes(r.status))
+    return [...out, h("p", {}, {reading: "Reading the receipt. This can take half a minute.", matching: `Looking the products up at Rimi ${r.progress ? "(" + r.progress + ")" : ""}`, adding: "Adding to Grocy…"}[r.status]),
+      h("p", {className: "soft small"}, "You can leave this page, it carries on.")];
+  if (r.status === "failed") return [...out, h("div", {className: "actions"}, h("button", {className: "main", onclick: () => post("retry")}, "Try again"), remove), whole(r)];
+  if (r.status === "unknown") {
+    const t = r.teach, again = sure && sure.id === r.id && sure.y === t.y && sure.col === t.col, input = h("input", {id: "char", maxLength: 2, autocomplete: "off", autocapitalize: "off", style: "width:80px;font-size:1.3rem;text-align:center"});
+    if (again) input.value = sure.char;
+    const teach = () => act(async () => {
+      const char = input.value.trim(), d = await api("POST", `receipts/${r.id}/teach`, {char, sure: again && sure.char === char});
+      sure = d.known ? {id: r.id, y: t.y, col: t.col, char} : null;
+      await load();
+    });
+    return [...out, h("p", {}, "This receipt has a character that hasn't been seen before. Which one is it? It's marked in the picture."),
+      picture(r, t, 3),
+      h("p", {className: "soft small"}, "Scroll the picture to see more of the receipt. This is the line as it was read, with � for what's unknown:"),
+      h("pre", {}, t.text + "\n" + " ".repeat(t.col) + "^"),
+      again && h("div", {className: "note warn"}, `“${sure.char}” is already known, but it looks different here. Check upper and lower case. If you're sure, tap “Remember it” again.`),
+      h("form", {onsubmit: e => { e.preventDefault(); teach(); }}, h("label", {htmlFor: "char"}, "Character (upper or lower case matters)"), input,
+        h("div", {className: "actions"}, h("button", {className: "main"}, "Remember it"), remove)), whole(r, t)];
+  }
+  const todo = r.lines.filter(x => !x.skip && !x.done), done = r.lines.filter(x => x.done), skipped = r.lines.filter(x => x.skip && !x.done);
+  if (panel === "due" && todo.length) return [...out, drawDue(r, todo, dates => post("due", {dates}))];
+  const section = (title, list) => list.length ? [h("h2", {}, title), list.map(x => drawLine(r, x))] : [];
+  if (todo.length) $("bar").replaceChildren(h("div", {className: "bar"}, h("div", {},
+    h("span", {className: "num"}, h("b", {}, plural(todo.length, "item")), " ", euro(todo.reduce((s, x) => s + x.total, 0))),
+    h("span", {className: "buttons"}, r.status === "ready" && h("button", {onclick: () => post("add", {stock: false})}, "Save products only"),
+      h("button", {className: "main", onclick: () => post("add")}, "Add to stock")))));
+  return [...out, r.status === "products" && h("div", {className: "note"}, "The products are in Grocy, but nothing from this receipt is in the stock."),
+    todo.length && h("div", {className: "actions"}, h("button", {onclick: () => { open = null; panel = "due"; typed = {}; draw(); window.scrollTo(0, 0); }}, "Enter due dates")),
+    section(r.status === "products" ? "Not in stock" : "To add", todo), section("Left out", skipped), section("In stock", done),
+    h("div", {className: "actions", style: "margin-top:24px"},
+      done.length ? h("button", {onclick: () => { if (panel === "undo") post("undo"); else { panel = "undo"; draw(); } }}, panel === "undo" ? "Tap again to confirm" : "Take it out of stock") : "", remove), whole(r)];
+}
+// The receipt's picture, 346 px wide, with the character at mark.col, mark.y marked.
+function picture(r, mark, zoom) {
+  const small = zoom === 3, img = h("img", {alt: "The receipt", src: `api/receipts/${r.id}/picture`});
+  const spot = mark && h("i", {className: "spot", style: `left:${(5 + 8 * mark.col) / 3.46}%;width:${8 / 3.46}%`});
+  const page = h("div", {className: "page", style: `width:${zoom ? 346 * zoom + "px" : "100%"}`}, img, spot);
+  const box = h("div", {className: "pic" + (small ? " small" : ""), tabIndex: 0}, page);
+  img.onload = () => {
+    if (!spot) return;
+    const k = 100 / img.naturalHeight;
+    spot.style.top = (mark.y - 2) * k + "%"; spot.style.height = 14 * k + "%";
+    if (small) box.scrollTo(spot.offsetLeft - box.clientWidth / 2 + 12, spot.offsetTop - box.clientHeight / 2 + 20);
+  };
+  img.onerror = () => box.replaceChildren(h("p", {className: "soft small", style: "padding:0 14px"}, "The picture can't be shown."));
+  return box;
+}
+// A button that shows the whole receipt below it. It doesn't redraw the page, so nothing typed is lost.
+function whole(r, mark) {
+  const place = h("div", {});
+  const show = zoom => place.replaceChildren(h("div", {className: "actions"},
+    h("button", {onclick: () => show(zoom ? 0 : 2.2)}, zoom ? "Fit to the screen" : "Enlarge")), picture(r, mark, zoom));
+  const b = h("button", {"aria-expanded": "false", onclick: () => {
+    const on = !place.childNodes.length;
+    if (on) show(0); else place.replaceChildren();
+    b.textContent = on ? "Hide the receipt" : "Show the whole receipt"; b.setAttribute("aria-expanded", String(on));
+  }}, "Show the whole receipt");
+  return h("div", {style: "margin-top:16px"}, b, place);
+}
+// All due dates on one screen. What was typed stays there if saving fails. Only what was changed is sent, the rest keeps following Grocy's defaults.
+function drawDue(r, list, save) {
+  const name = x => x.name || x.receipt_name, error = h("p", {className: "small", role: "alert", style: "color:var(--bad)"});
+  const rows = list.map(x => ({x, input: h("input", {id: "due-" + x.i, type: "date", min: r.date.slice(0, 10), value: typed[x.i] ?? x.due ?? "", oninput: e => { typed[x.i] = e.target.value; }})}));
+  const submit = e => {
+    e.preventDefault();
+    const bad = rows.find(d => d.input.validity.badInput);
+    if (bad) { error.textContent = `${name(bad.x)}: the date isn't complete.`; bad.input.focus(); return; }
+    const changed = rows.filter(d => d.input.value !== (d.x.due || ""));
+    if (changed.length) save(Object.fromEntries(changed.map(d => [d.x.i, d.input.value]))); else { panel = null; draw(); }
+  };
+  return h("form", {onsubmit: submit, noValidate: true}, h("h2", {}, "Due dates"),
+    h("p", {className: "soft small"}, "Dates already filled in are estimates from the product's default due days in Grocy, unless you changed them. Check them against the package. Leave the field empty for no due date."),
+    rows.map(({x, input}) => h("div", {className: "card due"}, h("label", {htmlFor: input.id}, name(x)), input)), error,
+    h("div", {className: "actions"}, h("button", {className: "main"}, "Save dates"), h("button", {type: "button", onclick: () => { panel = null; draw(); }}, "Cancel")));
+}
+const unitName = (r, x) => r.units[x.unit] || "?";
+function drawLine(r, x) {
+  const isOpen = open === x.i;
+  const tag = x.done ? ["ok", "Added"] : x.skip ? ["off", "Left out"] : x.new ? ["new", "New product"] : ["ok", "Known"];
+  const facts = [x.amount ? `${num(x.amount)} ${unitName(r, x)}${x.amount !== 1 ? ` at ${euro(x.price)}` : ""}` : null,
+    r.locations[x.location], x.group ? r.groups[x.group] : x.name ? "no group" : null, x.about && x.about.replace(/(\d) /g, "$1\u00a0"), x.due && "due\u00a0" + shortDay(x.due)].filter(Boolean).join(", ");
+  const toggle = () => { open = isOpen ? null : x.i; panel = null; draw(); };
+  return h("div", {className: "card" + (x.skip ? " off" : "")},
+    h("button", {className: "row", onclick: x.done ? null : toggle, "aria-expanded": x.done ? null : String(isOpen)},
+      h("div", {className: "top"}, h("span", {}, x.name || x.receipt_name), h("span", {className: "num"}, euro(x.total))),
+      h("div", {className: "soft small"}, h("span", {className: "tag " + tag[0]}, tag[1]), x.skip ? x.skip : facts),
+      !x.skip && !x.done && !x.amount && h("div", {className: "small", style: "color:var(--bad)"}, `Set the amount: the receipt says ${num(x.qty)} ${x.qty_unit}, Grocy counts in ${unitName(r, x)}`),
+      !x.skip && x.guess && h("div", {className: "small", style: "color:var(--new)"}, "Not found at Rimi. Check the group and location.")),
+    isOpen && h("div", {className: "open"}, drawLineOpen(r, x)));
+}
+function drawLineOpen(r, x) {
+  const change = body => act(async () => { receipt = await api("POST", `receipts/${r.id}/line/${x.i}`, body); open = panel = null; });
+  const show = p => async () => { if (p === "match") await act(async () => { products = await api("GET", "products"); panel = p; }); else { panel = p; draw(); } };
+  const cancel = h("button", {type: "button", onclick: () => { panel = null; draw(); }}, "Cancel");
+  const select = (id, table, value, none) => h("select", {id}, none && h("option", {value: ""}, none),
+    Object.entries(table).sort((a, b) => a[1].localeCompare(b[1])).map(([k, v]) => h("option", {value: k, selected: Number(k) === value}, v)));
+  if (x.skip) return h("div", {className: "actions"}, h("button", {className: "main", onclick: () => change({do: "restore"})}, "Put it back"));
+  if (panel === "edit") {
+    const name = h("input", {id: "f-name", value: x.name}), group = select("f-group", r.groups, x.group, "No group"), loc = select("f-loc", r.locations, x.location), unit = select("f-unit", r.units, x.unit);
+    return h("form", {onsubmit: e => { e.preventDefault(); change({do: "edit", name: name.value, group: group.value, location: loc.value, unit: unit.value}); }},
+      h("label", {htmlFor: "f-name"}, "Name"), name, h("label", {htmlFor: "f-group"}, "Group"), group, h("label", {htmlFor: "f-loc"}, "Location"), loc,
+      h("label", {htmlFor: "f-unit"}, "Counted in"), unit, h("div", {className: "actions"}, h("button", {className: "main"}, "Save"), cancel));
+  }
+  if (panel === "amount") {
+    const a = h("input", {id: "f-amount", inputMode: "decimal", value: x.amount ? num(x.amount) : ""});
+    return h("form", {onsubmit: e => { e.preventDefault(); change({do: "amount", amount: Number(a.value.replace(",", "."))}); }},
+      h("label", {htmlFor: "f-amount"}, `Amount in ${unitName(r, x)} (the receipt says ${num(x.qty)} ${x.qty_unit})`), a, h("div", {className: "actions"}, h("button", {className: "main"}, "Save"), cancel));
+  }
+  if (panel === "match") {
+    const list = h("div", {}), words = x.receipt_name.toLowerCase().match(/\p{L}{3,}/gu) || [];
+    const fillList = q => {
+      const hits = q ? products.filter(p => p.name.toLowerCase().includes(q.toLowerCase()))
+        : products.map(p => [words.filter(w => p.name.toLowerCase().includes(w.slice(0, 4))).length, p]).filter(a => a[0]).sort((a, b) => b[0] - a[0]).map(a => a[1]);
+      list.replaceChildren(...(hits.length ? hits.slice(0, 12).map(p => h("button", {type: "button", style: "width:100%;justify-content:space-between;margin-top:6px;text-align:left", onclick: () => change({do: "match", product: p.id})}, p.name, h("span", {className: "soft small"}, p.unit)))
+        : [h("p", {className: "soft small"}, q ? "No product has that in its name." : "Nothing similar in Grocy. Type part of a name.")]));
+    };
+    const q = h("input", {id: "f-q", type: "search", oninput: () => fillList(q.value.trim())});
+    fillList("");
+    return [h("label", {htmlFor: "f-q"}, "Find a product in Grocy"), q, list, h("div", {className: "actions"}, cancel)];
+  }
+  return [x.name && x.name !== x.receipt_name && h("p", {className: "soft small"}, "On the receipt: " + x.receipt_name),
+    x.link && h("p", {className: "small"}, h("a", {href: x.link, target: "_blank", rel: "noopener noreferrer", style: "color:var(--accent)"}, "See it at Rimi")),
+    h("div", {className: "actions"}, x.new && h("button", {onclick: show("edit")}, "Edit"), h("button", {onclick: show("amount")}, "Change amount"),
+      h("button", {onclick: show("match")}, x.new ? "I already have this product" : "Match to another product"), !x.new && h("button", {onclick: () => change({do: "new"})}, "Make it a new product"),
+      h("button", {onclick: () => change({do: "skip"})}, "Leave out"), h("button", {onclick: () => change({do: "never"})}, "Never import"))];
+}
+
+// --- products
+const SHOP = {rimi: "Rimi", selver: "Selver"};
+const needsLink = p => Object.values(p.shops).some(s => s.state === "open");
+function drawProducts() {
+  const pr = state.prices;
+  const head = [h("div", {className: "card", style: "padding:12px 14px"},
+    h("div", {className: "top"}, h("span", {}, pr.running ? "Checking the shops…" : pr.at ? `Last checked ${pr.at}` : "Not checked yet"), h("span", {className: "soft small"}, pr.running ? pr.progress : `daily at ${pr.time}`)),
+    !pr.running && Object.entries(pr.results).map(([s, t]) => h("div", {className: "soft small"}, `${s}: ${t}`)),
+    h("div", {className: "actions"}, h("button", {disabled: pr.running, onclick: () => act(async () => { await api("POST", "prices"); await load(); })}, "Check now")))];
+  if (!products) return [...head, h("p", {className: "soft"}, "Loading…")];
+  const sets = {todo: ["To link", products.filter(needsLink)], differ: ["Shops differ", products.filter(p => p.differences.length)], all: ["All", products]};
+  const list = h("div", {}), q = h("input", {type: "search", placeholder: "Search", "aria-label": "Search products", value: search, oninput: () => { search = q.value; fillList(); }});
+  const fillList = () => {
+    const hits = sets[filter][1].filter(p => p.name.toLowerCase().includes(search.trim().toLowerCase()));
+    list.replaceChildren(...(hits.length ? hits.map(drawProduct) : [h("p", {className: "soft"}, search ? "Nothing matches that search." : {todo: "Every product is linked to both shops.", differ: "Rimi and Selver agree on everything they both have.", all: "Grocy has no products yet."}[filter])]));
+  };
+  fillList();
+  return [...head, h("div", {className: "filters"}, Object.entries(sets).map(([k, [label, l]]) => h("button", {"aria-pressed": String(filter === k), onclick: () => { filter = k; open = panel = null; draw(); }}, `${label} (${l.length})`))), q, list];
+}
+function drawProduct(p) {
+  const isOpen = open === p.id;
+  const price = s => { const x = p.shops[s]; return x.state === "never" ? "not sold" : x.away ? "not available now" : x.price != null ? euro(x.price) + (x.sale ? " on sale" : "") : x.state === "open" ? "not linked" : x.state === "group" ? "" : "no price"; };
+  return h("div", {className: "card"},
+    h("button", {className: "row", "aria-expanded": String(isOpen), onclick: () => { open = isOpen ? null : p.id; panel = null; draw(); }},
+      h("div", {className: "top"}, h("span", {}, p.name), h("span", {className: "soft small"}, p.kcal ? `${num(p.kcal)} kcal per ${p.unit}` : "")),
+      h("div", {className: "soft small num"}, p.differences.length ? h("span", {className: "tag bad"}, "Shops differ") : "", Object.keys(SHOP).map(s => price(s) && `${SHOP[s]} ${price(s)}`).filter(Boolean).join(", "))),
+    isOpen && h("div", {className: "open"}, drawProductOpen(p)));
+}
+function drawProductOpen(p) {
+  const change = (path, body, text) => act(async () => { await api("POST", `products/${p.id}/${path}`, body); products = await api("GET", "products"); panel = null; flash = null; });
+  if (panel && panel.shop) {
+    const s = panel.shop, q = h("input", {id: "f-c", type: "search", value: panel.q}), url = h("input", {id: "f-u", type: "url", placeholder: `https://www.${s}.ee/…`});
+    return [h("form", {onsubmit: e => { e.preventDefault(); find(p, s, q.value); }}, h("label", {htmlFor: "f-c"}, `Search at ${SHOP[s]}`), q),
+      panel.hits.length ? panel.hits.map(c => h("button", {style: "width:100%;justify-content:flex-start;margin-top:6px;text-align:left", onclick: () => change(s, {do: "link", url: c.url})}, c.text)) : h("p", {className: "soft small"}, "Nothing found. Try other words, such as the Estonian name."),
+      h("form", {onsubmit: e => { e.preventDefault(); change(s, {do: "link", url: url.value}); }}, h("label", {htmlFor: "f-u"}, "Or paste the product's link"), url, h("div", {className: "actions"}, h("button", {}, "Use this link"),
+        h("button", {type: "button", onclick: () => change(s, {do: "never"})}, `${SHOP[s]} doesn't sell it`), h("button", {type: "button", onclick: () => { panel = null; draw(); }}, "Cancel")))];
+  }
+  return [p.differences.length ? h("div", {className: "note warn small"}, p.differences.map(d => h("div", {}, d)), h("p", {}, "A different package size usually means one link is for another package. Otherwise, check the packaging."),
+      h("div", {className: "actions"}, ["rimi", "selver"].map(s => h("button", {onclick: () => change("settle", {shop: s})}, `Use ${SHOP[s]}'s`)), h("button", {onclick: () => change("settle", {shop: "keep"})}, "Keep as it is"))) : "",
+    Object.keys(SHOP).map(s => { const x = p.shops[s];
+      return h("div", {style: "margin-top:12px"}, h("b", {}, SHOP[s]), " ", x.link ? h("a", {href: x.link, target: "_blank", rel: "noopener noreferrer", style: "color:var(--accent)"}, "open page") : h("span", {className: "soft"}, {never: "marked as not sold", group: "a group of products", open: "not linked"}[x.state] || ""),
+        x.away && h("div", {className: "soft small"}, `Not available now. Last price ${euro(x.price)} on ${x.updated}.`),
+        h("div", {className: "actions"}, h("button", {className: x.state === "open" ? "main" : "", onclick: () => find(p, s, p.name)}, x.link ? "Change link" : "Find it"),
+          x.state === "open" && h("button", {onclick: () => change(s, {do: "never"})}, `${SHOP[s]} doesn't sell it`),
+          x.state === "never" && h("button", {onclick: () => change(s, {do: "clear"})}, "It is sold there"), x.link && h("button", {onclick: () => change(s, {do: "clear"})}, "Remove link"))); })];
+}
+const find = (p, shop, q) => act(async () => { panel = {shop, q, hits: await api("GET", `candidates/${shop}?q=` + encodeURIComponent(q))}; });
+
+$("t-receipts").onclick = () => go("receipts"); $("t-products").onclick = () => go("products");
+document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
+draw(); load();
+</script>
+</body>
+</html>
