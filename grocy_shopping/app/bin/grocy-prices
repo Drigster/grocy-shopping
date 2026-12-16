@@ -6,7 +6,8 @@ Asks each shop once per product and takes everything from that one answer:
   - package size as a unit conversion, such as 1 Pack = 250 Gram
   - energy per stock unit in Grocy's own "Energy (kcal)" field
   - nutrition per 100 g/ml in the "... per 100 g/ml" product fields (created when missing)
-Size, energy and nutrition are only filled in where Grocy has nothing yet. Where the shops
+  - a product picture, from Rimi if it has one, otherwise from Selver
+Size, energy, nutrition and pictures are only filled in where Grocy has nothing yet. Where the shops
 differ, that is reported and the value is left out, unless --prefer says which to believe.
 
 Products are found by their "Rimi link" and "Selver link" fields, and at Selver also by
@@ -26,6 +27,7 @@ Config: ~/.config/grocy-prices/config.ini
 Report of the last full run: ~/.local/state/grocy-prices/prices-report.txt
 """
 import argparse
+import base64
 import configparser
 import datetime as dt
 import html
@@ -48,6 +50,8 @@ PAGES = HOME / ".cache/grocy-prices/rimi-pages.json"
 
 SELVER_API = "https://www.selver.ee/api/catalog/vue_storefront_catalog_et/product/_search"
 SELVER_WEB = "https://www.selver.ee/"
+SELVER_IMAGE = SELVER_WEB + "img/600/600/resize"
+RIMI_IMAGE = "https://rimibaltic-res.cloudinary.com/image/upload/b_white,c_limit,w_600,h_600,f_jpg,q_auto/"
 RIMI = "https://www.rimi.ee"
 RIMI_SEARCH = RIMI + "/epood/ee/otsing?query="
 SELVER_AGENT = "grocy-price-sync/1.0 (personal use, ~1 request/s)"
@@ -105,6 +109,13 @@ class Grocy:
 
     def post(self, path, body=None):
         return http_json(self.base + path, "POST", body if body is not None else {}, headers=self.headers)
+
+    def upload(self, group, name, data):
+        url = f"{self.base}files/{group}/{urllib.parse.quote(base64.b64encode(name.encode()).decode(), safe='')}"
+        req = urllib.request.Request(url, data=data, method="PUT",
+                                     headers={**self.headers, "Content-Type": "application/octet-stream"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            r.read()
 
 
 def connect():
@@ -318,7 +329,8 @@ def selver_item(src):
             "url": SELVER_WEB + (src.get("url_path") or src.get("url_key") or ""),
             "price": price, "sale": sale, "regular": regular if sale else None, "card": card_price(src),
             "unit_price": round(float(src["unit_price"]), 2) if src.get("unit_price") else None,
-            "size": size, "full_size": full, "nutrition": values if plausible(values) else {}}
+            "size": size, "full_size": full, "nutrition": values if plausible(values) else {},
+            "image": SELVER_IMAGE + src["image"] if str(src.get("image") or "").startswith("/") else None}
 
 
 def rimi_fetch(url):
@@ -379,6 +391,14 @@ def rimi_suggestions(name, n=3):
     return [it for s, it in scored[:n] if s]
 
 
+def rimi_image(data):
+    """Picture address from a product page's data, without Rimi's "no picture" placeholder."""
+    url = data.get("image")
+    url = url[0] if isinstance(url, list) and url else url
+    m = re.match(r"https://rimibaltic-res\.cloudinary\.com/.*/([\w-]+)$", url if isinstance(url, str) else "")
+    return RIMI_IMAGE + m[1] if m else None
+
+
 def rimi_parse(page, url=None):
     """A product page as a shop item (see Shop), or None if it has no price."""
     item = None
@@ -391,7 +411,8 @@ def rimi_parse(page, url=None):
             if isinstance(d, dict) and d.get("@type") == "Product" and d.get("offers") and not item:
                 offer = d["offers"][0] if isinstance(d["offers"], list) else d["offers"]
                 item = {"id": str(d.get("sku")), "name": d.get("name"), "url": url,
-                        "price": round(float(offer["price"]), 2)}  # per kg for loose goods
+                        "price": round(float(offer["price"]), 2),  # per kg for loose goods
+                        "image": rimi_image(d)}
     if not item:
         return None
     shown = re.search(r'class="price-wrapper(.*?)class="cta-wrapper', page, re.S)
@@ -457,7 +478,7 @@ def rimi_page(url, max_age=0):
 
 class Shop:
     """find() and suggest() give items: dicts with id, name, url, price, sale, regular, card,
-    unit_price, size ([unit, amount] or None) and nutrition ({field: value})."""
+    unit_price, size ([unit, amount] or None), nutrition ({field: value}) and image (url or None)."""
     key = label = ""
     fields = ()  # what prices are stored in, cleared when a product is unlinked
 
@@ -635,6 +656,41 @@ def fill(grocy, units, p, conversion, kcal, fields):
         p["userfields"] = {**(p.get("userfields") or {}), **fields}
 
 
+def fetch_image(shop, url):
+    """(picture, file ending). Raises ValueError if the answer isn't a picture."""
+    agent = RIMI_AGENT if shop == "rimi" else SELVER_AGENT
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": agent}), timeout=30) as r:
+        kind, data = r.headers.get_content_type(), r.read(5_000_000)
+    ending = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}.get(kind)
+    if not ending or not data:
+        raise ValueError(f"not a picture ({kind})")
+    return data, ending
+
+
+def add_picture(grocy, row, prefer=None, dry_run=False):
+    """Give a product without a picture the first one a shop has, Rimi's before Selver's."""
+    p = row["product"]
+    if p.get("picture_file_name"):
+        return
+    for key in sorted(SHOPS, key=lambda k: k != prefer):
+        url = (row[key] or {}).get("image")
+        if not url:
+            continue
+        try:
+            if not dry_run:
+                time.sleep(0.5)
+                data, ending = fetch_image(key, url)
+                name = f"{key}-{p['id']}-{row[key]['id']}.{ending}"
+                grocy.upload("productpictures", name, data)
+                grocy.put(f"objects/products/{p['id']}", {"picture_file_name": name})
+                p["picture_file_name"] = name
+        except (*NET_ERRORS, ValueError) as e:
+            row["notes"].append(f"no picture from {SHOPS[key].label}: {getattr(e, 'reason', None) or e}")
+            continue
+        row["filled"].append(f"picture from {SHOPS[key].label}")
+        return
+
+
 def use_shop(grocy, units, row, shop):
     """Take size and nutrition from one shop, replacing what Grocy has."""
     p = next(x for x in grocy.get("objects/products") if int(x["id"]) == int(row["product"]["id"]))
@@ -695,6 +751,7 @@ class Report:
                 out += [f"    {s.label}: {s.line(item)}" for s, item in found]
                 out += [f"    filled in: {t}" for t in r["filled"]]
                 out += [f"    shops differ: {t}" for t in r["differences"]]
+                out += [f"    {t}" for t in r["notes"]]
         for title, kind in (("Not available now", "away"), ("Not linked, use grocy-match", "open"), ("Errors", "error")):
             if hits := [i for i in self.issues if i["kind"] == kind]:
                 out += [f"\n== {title}"] + [f"  {i['product']}: {SHOPS[i['shop']].label}, {i['text']}" for i in hits]
@@ -724,7 +781,7 @@ def check(grocy, text="", prefer=None, dry_run=False, progress=None, only=None):
         if progress:
             progress(n, len(products), name)
         row = {"product": p, "known": known.get((pid, int(p["qu_id_stock"]))), "rimi": None, "selver": None,
-               "filled": [], "away": [], "differences": []}
+               "filled": [], "away": [], "differences": [], "notes": []}
         values, complete = {}, True
         for key, shop in SHOPS.items():
             if pid in not_sold.get(key, ()):
@@ -762,6 +819,7 @@ def check(grocy, text="", prefer=None, dry_run=False, progress=None, only=None):
             for note in row["differences"]:
                 report.issue("rimi", "differs", name, note)
         report.rows.append(row)
+        add_picture(grocy, row, prefer, dry_run)
         if dry_run:
             continue
         if fields and not fields_ready:

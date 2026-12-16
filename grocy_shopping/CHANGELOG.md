@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.5.0
+- Products without a picture get one from Rimi, or from Selver if Rimi has none
+
 ## 1.4.0
 - Enter due dates while reviewing a receipt
 

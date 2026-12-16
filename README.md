@@ -8,6 +8,7 @@ at Rimi and Selver in Estonia.
   from rimi.ee. You can also save only the products, without stock.
 - **Daily prices.** Rimi and Selver prices, card prices and prices per kg or litre are saved in
   Grocy product fields, and you're told where the shops disagree about size or nutrition.
+- **Product pictures.** Products without a picture get one from the shop.
 
 This is a hobby project and isn't connected to Rimi, Selver or Grocy.
 
@@ -29,7 +30,7 @@ New versions then show up as normal updates.
 
 | Script | What it does |
 |---|---|
-| `grocy-prices` | prices, package sizes and nutrition from both shops |
+| `grocy-prices` | prices, package sizes, nutrition and pictures from both shops |
 | `grocy-receipt` | adds receipts to Grocy, with a preview |
 | `rimi-receipt` | reads the receipt PDF |
 

@@ -21,3 +21,6 @@ which one it is.
 
 Products are found by their Rimi and Selver links. Open **Products → To link** to add missing links,
 or to say that a shop doesn't sell a product.
+
+Products without a picture get one from Rimi, or from Selver if Rimi has none. A picture that is
+already in Grocy is never replaced.
