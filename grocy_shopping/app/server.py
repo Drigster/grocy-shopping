@@ -586,7 +586,7 @@ def product_list():
 
 def candidates(shop, query):
     s = shops.SHOPS[shop]
-    return [{"text": s.line(c), "url": c["url"]} for c in s.suggest(query)]
+    return [{"text": s.line(c), "url": c["url"], "image": c.get("image")} for c in s.suggest(query)]
 
 
 def link_product(shop, pid, body):

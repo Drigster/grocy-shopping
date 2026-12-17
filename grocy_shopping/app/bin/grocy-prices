@@ -351,7 +351,7 @@ def euro(text):
 
 
 def rimi_search(query):
-    """Products from a Rimi search page: id, name, price, regular price, unit price, url."""
+    """Products from a Rimi search page: id, name, price, regular price, unit price, url, image."""
     page = rimi_fetch(RIMI_SEARCH + urllib.parse.quote(query))
     items = []
     for chunk in page.split('<li class="product-grid__item')[1:]:
@@ -365,7 +365,9 @@ def rimi_search(query):
             continue
         old = re.search(r"Tavahind:\s*([\d.,]+)", chunk)
         unit = re.search(r"Hind ühiku kohta:\s*([\d.,]+)", chunk)
+        pic = re.search(r'<img\s[^>]*?src="(https://rimibaltic-res\.cloudinary\.com/[^"]+)"', chunk)
         items.append({
+            "image": rimi_image({"image": pic[1]}) if pic else None,
             "id": str(g.get("id")), "name": g.get("name"), "price": round(float(g["price"]), 2),
             "regular": euro(old.group(1)) if old else None,
             "unit": euro(unit.group(1)) if unit else None,

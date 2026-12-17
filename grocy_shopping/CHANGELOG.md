@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.6.0
+- Linking a product: search results show pictures and have a button that opens the shop's page
+
 ## 1.5.0
 - Products without a picture get one from Rimi, or from Selver if Rimi has none
 
