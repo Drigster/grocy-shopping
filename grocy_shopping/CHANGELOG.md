@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.2
+- Receipts: new energy drinks (and Belief) go into an "Energy drinks" group, if there is one
+- Receipts: new kohukesed and energy drinks go under the generic products "Kohuke" and "Energy drink", if Grocy has them
+
 ## 1.6.1
 - Receipts: a product bought in packs but counted in rolls or pieces gets the right amount, such as 2 rolls for a pack of 2
 

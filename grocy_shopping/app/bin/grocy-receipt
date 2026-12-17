@@ -69,7 +69,7 @@ CATEGORIES = [
     (r"^valmistoit", "Ready meals", "Fridge", "Pack"),
     (r"^liha.*/lihapallid-ja-pihvid", "Ready meals", "Fridge", "Pack"),
     (r"^liha", "Meat & sausages", "Fridge", "Pack"),
-    (r"^joogid/energiajook", "Drinks", "Shelf", "Can"),
+    (r"^joogid/energiajook", "Energy drinks", "Shelf", "Can"),
     (r"^joogid", "Drinks", "Shelf", "Bottle"),
     (r"^kauasailivad.*/maitseained", "Spices", "Shelf", "Jar"),
     (r"^kauasailivad.*/konserveeritud-koogiviljad", "Jarred goods", "Shelf", "Jar"),
@@ -80,6 +80,17 @@ CATEGORIES = [
     (r"^maiustused", "Snacks & sweets", "Shelf", "Pack"),
     (r"^puuviljad[^/]*/(puuviljad|juurviljad[^/]*/tomat)", "Fruit & vegetables", "Shelf", "Pack"),
     (r"^puuviljad", "Fruit & vegetables", "Fridge", "Pack"),
+]
+# receipt name -> group, location, unit, for products Rimi files somewhere unhelpful. Checked first.
+NAMES = [
+    (r"\bbelief\b", "Energy drinks", "Shelf", "Bottle"),  # "energy water", listed as flavoured water
+]
+GROUP_FALLBACK = {"Energy drinks": "Drinks"}  # when Grocy has no such group
+# new products go under this generic product, if Grocy has it: (rimi.ee category, receipt name, generic product)
+PARENTS = [
+    (r"/kohukesed", None, "Kohuke"),
+    (r"^joogid/energiajook", None, "Energy drink"),
+    (None, r"\bbelief\b", "Energy drink"),
 ]
 # What one unit is in grams or millilitres, for products counted by weight or volume
 MEASURE = {"gram": ("g", 1), "kilogram": ("g", 1000), "milliliter": ("ml", 1), "liter": ("ml", 1000)}
@@ -302,11 +313,14 @@ def identify(line, st):
     if exact and (pid := st.by_rimi.get(exact["id"])):
         line.pid = pid
         return
-    group, location, unit = next((r[1:] for r in CATEGORIES if category and re.search(r[0], category)),
-                                 (None, "Shelf", "Pack"))
+    group, location, unit = next((r[1:] for r in NAMES if re.search(r[0], line.name, re.I)), None) or next(
+        (r[1:] for r in CATEGORIES if category and re.search(r[0], category)), (None, "Shelf", "Pack"))
+    parent = next((st.by_name.get(norm(r[2])) for r in PARENTS
+                   if (r[0] and category and re.search(r[0], category)) or (r[1] and re.search(r[1], line.name, re.I))), None)
     if line.unit in SIZES:
         unit = "Kilogram"
-    line.new = {"name": line.name, "group": ident(st.groups, group),
+    line.new = {"name": line.name, "parent": parent,
+                "group": ident(st.groups, group) or ident(st.groups, GROUP_FALLBACK.get(group)),
                 "location": ident(st.locations, location) or next(iter(st.locations), None),
                 "unit": ident(st.units, unit) or next(iter(st.units), None),
                 "link": exact["url"] if exact else None, "guess": exact is None,
@@ -572,6 +586,18 @@ def ask(rec, lines, st, choices, note):
 
 # --- writing to Grocy --------------------------------------------------------
 
+def add_to_parent(st, pid, unit, parent):
+    """Put a new product under a generic one, counting 1 of its unit as 1 of the parent's,
+    such as 1 can as 1 piece. Not for products sold by weight or volume."""
+    to = int(parent["qu_id_stock"])
+    if any(st.units.get(u, "").lower() in MEASURE for u in (unit, to)):
+        return False
+    if to != unit:
+        shops.add_conversion(st.g, pid, unit, to, 1)
+    st.g.put(f"objects/products/{pid}", {"parent_product_id": int(parent["id"])})
+    return True
+
+
 def add(rec, lines, st, choices, note, stock=True):
     """Create new products and add the purchases; without stock only the products. Returns how many."""
     store, bought = st.store_id(), rec["date"][:10]
@@ -601,6 +627,8 @@ def add(rec, lines, st, choices, note, stock=True):
                 st.g.put(f"userfields/products/{x.pid}", fields)
             if conversion:
                 shops.add_conversion(st.g, x.pid, n["unit"], ident(st.units, conversion[0]), conversion[1])
+            if (parent := st.products.get(n.get("parent"))) and add_to_parent(st, x.pid, n["unit"], parent):
+                st.products[x.pid]["parent_product_id"] = parent["id"]
         else:
             choices.set(x.name, product_id=x.pid, **({"per_piece": x.per_piece} if x.per_piece else {}))
         if not stock:
