@@ -127,6 +127,14 @@ class Stock:
         self.groups = {int(x["id"]): x["name"] for x in get("objects/product_groups")}
         self.locations = {int(x["id"]): x["name"] for x in get("objects/locations")}
         self.units = {int(x["id"]): x["name"] for x in get("objects/quantity_units")}
+        # product bought in packs but counted in something else -> how many of those are in a pack
+        self.per_pack = {}
+        for q in get("objects/quantity_unit_conversions"):
+            p = self.products.get(int(q["product_id"] or 0))
+            bought = p and int(p.get("qu_id_purchase") or p["qu_id_stock"])
+            if (p and bought != int(p["qu_id_stock"]) and self.units.get(bought, "").lower() not in MEASURE
+                    and (int(q["from_qu_id"]), int(q["to_qu_id"])) == (bought, int(p["qu_id_stock"]))):
+                self.per_pack[int(p["id"])] = float(q["factor"])
         self.by_rimi, self.by_name = {}, {}
         for pid, p in self.products.items():
             if str(p.get("active", 1)) != "1":
@@ -217,6 +225,8 @@ class Line:
             return round(self.qty * size / measure[1], 4) if measure and measure[0] == kind else None
         if self.per_piece:
             return round(self.qty * self.per_piece, 4)
+        if self.pid in st.per_pack:
+            return round(self.qty * st.per_pack[self.pid], 4)
         if not measure:
             return self.qty
         # counted on the receipt but measured in Grocy: use the size in the name, such as 500g

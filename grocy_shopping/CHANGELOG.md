@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.6.1
+- Receipts: a product bought in packs but counted in rolls or pieces gets the right amount, such as 2 rolls for a pack of 2
+
 ## 1.6.0
 - Linking a product: search results show pictures and have a button that opens the shop's page
 
