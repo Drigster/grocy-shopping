@@ -594,7 +594,8 @@ def add_to_parent(st, pid, unit, parent):
         return False
     if to != unit:
         shops.add_conversion(st.g, pid, unit, to, 1)
-    st.g.put(f"objects/products/{pid}", {"parent_product_id": int(parent["id"])})
+    st.g.put(f"objects/products/{pid}", {"parent_product_id": int(parent["id"]),  # and the parent's "no opening"
+                                         "disable_open": 1 if str(parent.get("disable_open")) == "1" else 0})
     return True
 
 
