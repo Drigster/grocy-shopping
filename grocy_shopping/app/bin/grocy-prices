@@ -56,9 +56,14 @@ RIMI = "https://www.rimi.ee"
 RIMI_SEARCH = RIMI + "/epood/ee/otsing?query="
 SELVER_AGENT = "grocy-price-sync/1.0 (personal use, ~1 request/s)"
 RIMI_AGENT = "Mozilla/5.0 (X11; Linux x86_64) grocy-price-sync/1.0 (personal use, ~1 request/2s)"
+RIMI_CASHBACK = 0.03  # Rimi gives 3 % of the price back
 DELAY = {"selver": 1.0, "rimi": 2.0}  # seconds between requests to a shop
 NET_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError)
 
+# price fields this script makes itself: name -> (caption, type, show as column, sort number)
+PRICE_FIELDS = {
+    "rimi_cashback_price": (f"Rimi price after {RIMI_CASHBACK:.0%} cashback", "number-currency", 1, 21),
+}
 # product field -> (caption, start of the row's name on rimi.ee)
 FIELDS = {
     "nutrition_kcal": ("Energy, kcal per 100 g/ml", "energia"),
@@ -151,8 +156,12 @@ class Units:
 
 
 def ensure_fields(grocy):
-    """Create the nutrition fields Grocy doesn't have yet."""
+    """Create the price and nutrition fields Grocy doesn't have yet."""
     have = {f["name"] for f in grocy.get("objects/userfields") if f["entity"] == "products"}
+    for name, (caption, kind, column, sort) in PRICE_FIELDS.items():
+        if name not in have:
+            grocy.post("objects/userfields", {"entity": "products", "name": name, "caption": caption, "type": kind,
+                                              "show_as_column_in_tables": column, "sort_number": sort})
     for i, (name, (caption, _)) in enumerate(FIELDS.items()):
         if name not in have:
             grocy.post("objects/userfields",
@@ -505,13 +514,18 @@ class Shop:
 
 class Rimi(Shop):
     key, label = "rimi", "Rimi"
-    fields = ("rimi_price", "rimi_unit_price", "rimi_discount", "rimi_updated")
+    fields = ("rimi_price", "rimi_cashback_price", "rimi_unit_price", "rimi_discount", "rimi_updated")
 
     def find(self, link, eans=(), max_age=0):
         return rimi_page(link, max_age) if link else None
 
     def suggest(self, query, n=6):
         return [i for i in rimi_suggestions(query, n) if i.get("url")]
+
+    def values(self, item, now):
+        out = super().values(item, now)
+        out["rimi_cashback_price"] = round(item["price"] * (1 - RIMI_CASHBACK), 2)
+        return out
 
 
 class Selver(Shop):
@@ -824,7 +838,7 @@ def check(grocy, text="", prefer=None, dry_run=False, progress=None, only=None):
         add_picture(grocy, row, prefer, dry_run)
         if dry_run:
             continue
-        if fields and not fields_ready:
+        if (values or fields) and not fields_ready:
             ensure_fields(grocy)
             fields_ready = True
         if values or fields or conversion or kcal:

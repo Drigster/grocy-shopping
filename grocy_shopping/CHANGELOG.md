@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.7.0
+- Prices: new product field "Rimi price after 3% cashback", filled with every Rimi price check
+
 ## 1.6.3
 - Receipts: a new product put under a generic one also gets its "Disable open" setting
 
