@@ -60,9 +60,20 @@ RIMI_CASHBACK = 0.03  # Rimi gives 3 % of the price back
 DELAY = {"selver": 1.0, "rimi": 2.0}  # seconds between requests to a shop
 NET_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError)
 
-# price fields this script makes itself: name -> (caption, type, show as column, sort number)
+# link and price fields: name -> (caption, type, show as column, sort number)
 PRICE_FIELDS = {
+    "rimi_link": ("Rimi link", "link", 0, 10),
+    "selver_link": ("Selver link", "link", 0, 11),
+    "rimi_price": ("Rimi price", "number-currency", 1, 20),
     "rimi_cashback_price": (f"Rimi price after {RIMI_CASHBACK:.0%} cashback", "number-currency", 1, 21),
+    "rimi_unit_price": ("Rimi price per kg/l", "number-currency", 0, 22),
+    "rimi_discount": ("Rimi discount", "checkbox", 0, 23),
+    "rimi_updated": ("Rimi price updated", "datetime", 0, 24),
+    "selver_price": ("Selver price", "number-currency", 1, 30),
+    "selver_card_price": ("Selver card price", "number-currency", 1, 31),
+    "selver_unit_price": ("Selver price per kg/l", "number-currency", 0, 32),
+    "selver_discount": ("Selver discount", "checkbox", 0, 33),
+    "selver_updated": ("Selver price updated", "datetime", 0, 34),
 }
 # product field -> (caption, start of the row's name on rimi.ee)
 FIELDS = {
@@ -156,7 +167,7 @@ class Units:
 
 
 def ensure_fields(grocy):
-    """Create the price and nutrition fields Grocy doesn't have yet."""
+    """Create the link, price and nutrition fields Grocy doesn't have yet."""
     have = {f["name"] for f in grocy.get("objects/userfields") if f["entity"] == "products"}
     for name, (caption, kind, column, sort) in PRICE_FIELDS.items():
         if name not in have:

@@ -596,10 +596,12 @@ def link_product(shop, pid, body):
         host = urllib.parse.urlparse(url).hostname or ""
         if not url.startswith("https://") or not (host == f"{shop}.ee" or host.endswith(f".{shop}.ee")):
             raise UserError(f"That isn't a {s.label} link.")
+        shops.ensure_fields(grocy)
         grocy.put(f"userfields/products/{pid}", {f"{shop}_link": url})
         mark_sold(shop, pid, True)
         Prices.keep(shops.check(grocy, only={pid}))  # price, size, nutrition and comparison at once
     elif do in ("never", "clear"):
+        shops.ensure_fields(grocy)
         grocy.put(f"userfields/products/{pid}", {f"{shop}_link": "", **{f: "" for f in s.fields}})
         mark_sold(shop, pid, do == "clear")
         Prices.forget(pid)

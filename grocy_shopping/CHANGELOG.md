@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.7.1
+- The product fields for shop links and prices are now created when Grocy doesn't have them, so the app works with a new Grocy
+
 ## 1.7.0
 - Prices: new product field "Rimi price after 3% cashback", filled with every Rimi price check
 
