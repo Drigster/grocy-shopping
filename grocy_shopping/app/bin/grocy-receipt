@@ -617,14 +617,14 @@ def add(rec, lines, st, choices, note, stock=True):
             # remember at once, so a retry after an error doesn't create it again
             choices.set(x.name, product_id=x.pid, **({"per_piece": x.per_piece} if x.per_piece else {}))
             fields = {f: f"{v:g}" for f, v in n["nutrition"].items()}
-            if (n["nutrition"] or n.get("page")) and not fields_ready:
-                shops.ensure_fields(st.g)
-                fields_ready = True
             if n["link"]:
                 fields["rimi_link"] = n["link"]
             if n.get("page"):
                 fields.update(shops.SHOPS["rimi"].values(n["page"], f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}"))
             if fields:
+                if not fields_ready:
+                    shops.ensure_fields(st.g)
+                    fields_ready = True
                 st.g.put(f"userfields/products/{x.pid}", fields)
             if conversion:
                 shops.add_conversion(st.g, x.pid, n["unit"], ident(st.units, conversion[0]), conversion[1])
