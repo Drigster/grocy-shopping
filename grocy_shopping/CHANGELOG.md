@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.10.0
+- Receipts: default due days are now the median of the last 5 times a product was bought, instead of only the latest date
+
 ## 1.9.0
 - Receipts: a due date you enter also sets the product's default due days, counted from the receipt's date
 

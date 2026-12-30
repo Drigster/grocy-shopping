@@ -25,6 +25,7 @@ import importlib.util
 import json
 import pathlib
 import re
+import statistics
 import sys
 import time
 import urllib.error
@@ -39,6 +40,7 @@ except ImportError:
 BIN = pathlib.Path(__file__).resolve().parent
 TTY = sys.stdout.isatty()
 NEVER = "2999-12-31"  # Grocy's date for "no due date"
+DUE_HISTORY = 5  # days of shopping that a product's default due days are worked out from
 STORE = "Rimi"
 
 
@@ -175,11 +177,37 @@ class Stock:
                 **{k: e[k] for k in ("amount", "price", "location_id", "shopping_location_id", "purchased_date", "note")},
                 "open": str(e["open"]) == "1", "best_before_date": due})
 
-    def learn_due(self, pid, due, bought):
-        """Make the days from buying to this due date the product's default. Returns whether that changed it."""
-        days = (dt.date.fromisoformat(due) - dt.date.fromisoformat(bought)).days
-        # no due date says nothing about the next one, and 0 days would mean "no default"
-        if due == NEVER or days <= 0 or int(self.products[pid].get("default_best_before_days") or 0) == days:
+    def due_days(self, pid):
+        """{day bought: days until due} from Grocy's log, after later corrections. One value per day."""
+        q = urllib.parse.urlencode([("query[]", f"product_id={pid}"), ("query[]", "undone=0")])
+        last = {}  # stock entry -> its newest purchase or edit
+        for r in sorted(self.g.get(f"objects/stock_log?{q}"), key=lambda r: int(r["id"])):
+            if int(r["product_id"]) == pid and r["transaction_type"] in ("purchase", "stock-edit-new"):
+                last[r["stock_id"]] = r
+        out = {}
+        # corrected dates first, then unopened packages, then the earliest date
+        for r in sorted(last.values(), key=lambda r: (r["transaction_type"] == "purchase", bool(r["opened_date"]),
+                                                      r["best_before_date"] or NEVER)):
+            due, bought = r["best_before_date"] or NEVER, r["purchased_date"]
+            if due != NEVER and bought:
+                days = (dt.date.fromisoformat(due) - dt.date.fromisoformat(bought)).days
+                if days > 0:  # 0 would mean "no default"
+                    out.setdefault(bought, days)
+        return out
+
+    def learn_due(self, pid, due, bought, in_log=True):
+        """After a due date was entered: make the median of the last purchases the product's default.
+        Returns whether that changed it."""
+        if due == NEVER:  # says nothing about the next one
+            return False
+        known = self.due_days(pid)
+        if not in_log and (days := (dt.date.fromisoformat(due) - dt.date.fromisoformat(bought)).days) > 0:
+            known[bought] = days
+        if not known:
+            return False
+        # the lower one of two middle values: better a bit early than late
+        days = statistics.median_low([known[d] for d in sorted(known)[-DUE_HISTORY:]])
+        if int(self.products[pid].get("default_best_before_days") or 0) == days:
             return False
         self.g.put(f"objects/products/{pid}", {"default_best_before_days": days})
         self.products[pid]["default_best_before_days"] = days
@@ -681,9 +709,9 @@ def add(rec, lines, st, choices, note, stock=True):
                 st.products[x.pid]["parent_product_id"] = parent["id"]
         else:
             choices.set(x.name, product_id=x.pid, **({"per_piece": x.per_piece} if x.per_piece else {}))
-        if x.due:
-            st.learn_due(x.pid, x.due, bought)
         if not stock:
+            if x.due:
+                st.learn_due(x.pid, x.due, bought, in_log=False)
             if created:
                 count += 1
                 print(green("  saved ") + st.products[x.pid]["name"])
@@ -693,6 +721,8 @@ def add(rec, lines, st, choices, note, stock=True):
             "purchased_date": bought, "best_before_date": due_date(x, st, bought),
             "location_id": st.products[x.pid]["location_id"], "shopping_location_id": store, "note": note})
         x.done = True
+        if x.due:
+            st.learn_due(x.pid, x.due, bought)
         count += 1
         print(green("  added ") + f"{num(amount)} {x.stock_unit(st)}  {st.products[x.pid]['name']}")
     return count

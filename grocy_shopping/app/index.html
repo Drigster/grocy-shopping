@@ -243,7 +243,7 @@ function drawDue(r, list, save) {
     if (changed.length) save({dates: part("dates"), stock: part("stock")}); else { panel = null; draw(); }
   };
   return h("form", {onsubmit: submit, noValidate: true}, h("h2", {}, "Due dates"),
-    h("p", {className: "soft small"}, "Dates already filled in are estimates from the product's default due days in Grocy, unless you changed them. Check them against the package. Leave the field empty for no due date. A date you enter also sets the product's default due days, counted from the receipt's date."),
+    h("p", {className: "soft small"}, "Dates already filled in are estimates from the product's default due days in Grocy, unless you changed them. Check them against the package. Leave the field empty for no due date. A date you enter also updates the product's default due days: the median of the last 5 times you bought it."),
     rows.map(({name, about, input}) => h("div", {className: "card due"}, h("label", {htmlFor: input.id}, name, about && h("div", {className: "soft small"}, about)), input)), error,
     h("div", {className: "actions"}, h("button", {className: "main"}, "Save dates"), h("button", {type: "button", onclick: () => { panel = null; draw(); }}, "Cancel")));
 }
