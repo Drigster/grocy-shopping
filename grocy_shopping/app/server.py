@@ -437,7 +437,14 @@ class Receipt:
             self.save()
             for e, date in edits:
                 st.set_due(e, date)
-            return f"Changed {len(edits)} due date{'s' if len(edits) != 1 else ''} in Grocy." if edits else ""
+            # one default per product: from an unopened package if there is one, then the earliest date
+            best = {}
+            for e, date in sorted(edits, key=lambda d: (str(d[0]["open"]) == "1", d[1])):
+                best.setdefault(int(e["product_id"]), date)
+            learned = sum(st.learn_due(pid, date, self.bought) for pid, date in best.items())
+            return (f"Changed {len(edits)} due date{'s' if len(edits) != 1 else ''} in Grocy"
+                    + (f", and the default due days of {learned} product{'s' if learned != 1 else ''}." if learned else ".")
+                    ) if edits else ""
 
     def add(self, stock=True):
         with self.lock:

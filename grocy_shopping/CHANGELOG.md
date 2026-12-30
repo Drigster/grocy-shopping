@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.9.0
+- Receipts: a due date you enter also sets the product's default due days, counted from the receipt's date
+
 ## 1.8.0
 - Receipts: "Enter due dates" also works after a receipt was added, and changes the dates in Grocy
 - Receipts: items in stock show their due date

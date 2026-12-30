@@ -175,6 +175,16 @@ class Stock:
                 **{k: e[k] for k in ("amount", "price", "location_id", "shopping_location_id", "purchased_date", "note")},
                 "open": str(e["open"]) == "1", "best_before_date": due})
 
+    def learn_due(self, pid, due, bought):
+        """Make the days from buying to this due date the product's default. Returns whether that changed it."""
+        days = (dt.date.fromisoformat(due) - dt.date.fromisoformat(bought)).days
+        # no due date says nothing about the next one, and 0 days would mean "no default"
+        if due == NEVER or days <= 0 or int(self.products[pid].get("default_best_before_days") or 0) == days:
+            return False
+        self.g.put(f"objects/products/{pid}", {"default_best_before_days": days})
+        self.products[pid]["default_best_before_days"] = days
+        return True
+
     def later(self, purchase):
         """What happened to this stock entry after the purchase:
         (transactions that only changed the due date, newest first; all other log rows)"""
@@ -671,6 +681,8 @@ def add(rec, lines, st, choices, note, stock=True):
                 st.products[x.pid]["parent_product_id"] = parent["id"]
         else:
             choices.set(x.name, product_id=x.pid, **({"per_piece": x.per_piece} if x.per_piece else {}))
+        if x.due:
+            st.learn_due(x.pid, x.due, bought)
         if not stock:
             if created:
                 count += 1

@@ -15,6 +15,9 @@ you confirm it. **Enter due dates** shows all items on one screen; dates already
 the product's default due days in Grocy. Forgot them? Open the receipt later and use the same button:
 it then changes the dates of what is still in stock.
 
+A date you enter also becomes the product's default due days, counted from the receipt's date. For items
+not in stock yet, that happens when you add them. Leaving a date empty doesn't change the default.
+
 If a receipt has a letter that hasn't been seen before, the app shows it in the picture and asks
 which one it is.
 
