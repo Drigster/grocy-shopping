@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.8.0
+- Receipts: "Enter due dates" also works after a receipt was added, and changes the dates in Grocy
+- Receipts: items in stock show their due date
+- Receipts: "Take it out of stock" no longer keeps items just because their due date was changed
+
 ## 1.7.1
 - The product fields for shop links and prices are now created when Grocy doesn't have them, so the app works with a new Grocy
 

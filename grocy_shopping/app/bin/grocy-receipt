@@ -162,11 +162,50 @@ class Stock:
                                     ("query[]", "undone=0")])
         return [r for r in self.g.get(f"objects/stock_log?{q}") if r.get("note") == note]
 
-    def touched(self, purchase):
-        """Was this stock entry used, opened, moved or edited after the purchase?"""
+    def entries(self, note):
+        """What is still in stock from the purchases with this note"""
+        q = urllib.parse.urlencode({"query[]": f"note={note}"})
+        return [r for r in self.g.get(f"objects/stock?{q}") if r.get("note") == note]
+
+    def set_due(self, entry, due):
+        """Change only the due date of something in stock."""
+        e = self.g.get(f"objects/stock/{int(entry['id'])}")  # as it is now: Grocy replaces every field
+        if e["best_before_date"] != due:
+            self.g.put(f"stock/entry/{int(e['id'])}", {
+                **{k: e[k] for k in ("amount", "price", "location_id", "shopping_location_id", "purchased_date", "note")},
+                "open": str(e["open"]) == "1", "best_before_date": due})
+
+    def later(self, purchase):
+        """What happened to this stock entry after the purchase:
+        (transactions that only changed the due date, newest first; all other log rows)"""
         q = urllib.parse.urlencode([("query[]", f"stock_id={purchase['stock_id']}"), ("query[]", "undone=0")])
-        return any(int(r["id"]) > int(purchase["id"]) and r["stock_id"] == purchase["stock_id"]
-                   for r in self.g.get(f"objects/stock_log?{q}"))
+        edits, other = {}, []
+        for r in self.g.get(f"objects/stock_log?{q}"):
+            if int(r["id"]) > int(purchase["id"]) and r["stock_id"] == purchase["stock_id"]:
+                if r["transaction_type"] in ("stock-edit-old", "stock-edit-new"):
+                    edits.setdefault(r["transaction_id"], []).append(r)
+                else:
+                    other.append(r)
+        dates = []
+        for tid, rows in edits.items():
+            same = all(len({str(r[k]) for r in rows}) == 1 for k in ("amount", "price", "location_id", "shopping_location_id"))
+            if same and len(rows) == 2:
+                dates.append((max(int(r["id"]) for r in rows), tid))
+            else:
+                other += rows
+        return [tid for _, tid in sorted(dates, reverse=True)], other
+
+    def touched(self, purchase):
+        """Was this stock entry used, opened, moved or edited (other than its due date) after the purchase?"""
+        return bool(self.later(purchase)[1])
+
+    def undo(self, tid, rows):
+        """Undo the purchase transaction tid. Grocy wants later changes of the due date undone first."""
+        for r in rows:
+            if r["transaction_id"] == tid:
+                for edit in self.later(r)[0]:
+                    self.post(f"stock/transactions/{edit}/undo")
+        self.post(f"stock/transactions/{tid}/undo")
 
     def store_id(self):
         for s in self.g.get("objects/shopping_locations"):
@@ -667,7 +706,7 @@ def undo(st, note):
     ok = True
     for tid in dict.fromkeys(r["transaction_id"] for r in rows):
         try:
-            st.post(f"stock/transactions/{tid}/undo")
+            st.undo(tid, rows)
         except urllib.error.HTTPError as e:
             names = [st.products.get(int(r["product_id"]), {}).get("name") for r in rows if r["transaction_id"] == tid]
             print(red(f"  not undone: {', '.join(map(str, names))}: {api_error(e)}"))

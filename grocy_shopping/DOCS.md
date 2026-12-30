@@ -12,7 +12,8 @@
 
 Open **Shopping** in the sidebar and add the PDF from the Rimi app. Nothing goes into Grocy before
 you confirm it. **Enter due dates** shows all items on one screen; dates already filled in come from
-the product's default due days in Grocy.
+the product's default due days in Grocy. Forgot them? Open the receipt later and use the same button:
+it then changes the dates of what is still in stock.
 
 If a receipt has a letter that hasn't been seen before, the app shows it in the picture and asks
 which one it is.

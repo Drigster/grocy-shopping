@@ -305,7 +305,9 @@ class Receipt:
             if self.status in SETTLED and self.lines is not None:
                 st = self.refresh()
                 self.settle()
-                return {**self.summary(), "lines": [self.line_view(i, x, st) for i, x in enumerate(self.lines)],
+                entries = st.entries(self.note) if any(x.done for x in self.lines) else []
+                return {**self.summary(), "lines": [self.line_view(i, x, st, entries) for i, x in enumerate(self.lines)],
+                        "stock": [self.entry_view(e, st) for e in entries],
                         "groups": st.groups, "locations": st.locations, "units": st.units}
             out = self.summary()
             if self.status == "unknown":
@@ -319,7 +321,15 @@ class Receipt:
                 "store": r.get("store"), "date": r.get("date"), "receipt_no": r.get("receipt_no"),
                 "total": r.get("total") and float(r["total"])}
 
-    def line_view(self, i, x, st):
+    @staticmethod
+    def entry_view(e, st):
+        """Something in stock. Grocy splits a purchase when part of it is opened, so there can be more than one."""
+        p, due = st.products.get(int(e["product_id"]), {}), e["best_before_date"]
+        return {"id": int(e["id"]), "name": p.get("name", "?"), "amount": float(e["amount"]),
+                "unit": p and int(p["qu_id_stock"]), "due": None if due == importer.NEVER else due,
+                "open": str(e["open"]) == "1"}
+
+    def line_view(self, i, x, st, entries):
         out = {"i": i, "receipt_name": x.name, "qty": x.qty, "qty_unit": x.unit, "total": round(x.total, 2),
                "skip": x.skip, "done": x.done, "new": bool(x.new)}
         p = x.new or st.products.get(x.pid)
@@ -329,7 +339,11 @@ class Receipt:
             out.update(name=p["name"], group=group and int(group), location=location and int(location),
                        amount=amount, unit=p["unit"] if x.new else int(p["qu_id_stock"]),
                        price=round(x.total / amount, 4) if amount else None)
-            if not x.done:
+            if x.done:
+                due = min((e["best_before_date"] or importer.NEVER for e in entries if int(e["product_id"]) == x.pid),
+                          default=importer.NEVER)
+                out.update(due=None if due == importer.NEVER else due)
+            else:
                 due = importer.due_date(x, st, self.bought)
                 out.update(due=None if due == importer.NEVER else due, due_set=bool(x.due))
             if x.new:
@@ -394,16 +408,26 @@ class Receipt:
                 raise UserError("Unknown action.")
             self.save()
 
-    def set_due(self, dates):
-        """dates: {line number: ISO date, or "" for no due date}"""
+    def set_due(self, dates, stock):
+        """dates: {line number: ISO date, or "" for no due date}; stock: the same by stock entry, for what is in Grocy"""
         with self.lock:
             if self.status not in SETTLED or self.lines is None:
                 raise UserError("This receipt is busy, try again in a moment.")
-            new = {}
+            new, edits = {}, []
+            if stock:
+                st = importer.Stock(grocy)
+                entries = {int(e["id"]): e for e in st.entries(self.note)}
+                for i, date in stock.items():
+                    if not (e := entries.get(int(i))):
+                        raise UserError("Something on this list was used or changed in Grocy meanwhile. Cancel and open the due dates again.")
+                    try:
+                        edits.append((e, importer.parse_due(str(date) or "-", self.bought)))
+                    except ValueError as err:
+                        raise UserError(f"{st.products.get(int(e['product_id']), {}).get('name', '?')}: {err}")
             for i, date in dates.items():
                 x = self.lines[int(i)]
                 if x.done:
-                    raise UserError(f"{x.name} is already in Grocy. Change its due date there.")
+                    raise UserError(f"{x.name} is in Grocy by now. Cancel and open the due dates again.")
                 try:
                     new[int(i)] = importer.parse_due(str(date) or "-", self.bought)
                 except ValueError as e:
@@ -411,6 +435,9 @@ class Receipt:
             for i, date in new.items():
                 self.lines[i].due = date
             self.save()
+            for e, date in edits:
+                st.set_due(e, date)
+            return f"Changed {len(edits)} due date{'s' if len(edits) != 1 else ''} in Grocy." if edits else ""
 
     def add(self, stock=True):
         with self.lock:
@@ -453,7 +480,7 @@ class Receipt:
             rows = st.purchases(self.note)
             used = [r for r in rows if st.touched(r)]
             for tid in dict.fromkeys(r["transaction_id"] for r in rows if r not in used):
-                st.post(f"stock/transactions/{tid}/undo")
+                st.undo(tid, rows)
             self.set("ready")
             self.refresh()
             self.save()
@@ -851,8 +878,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         r.change(int(i), body)
                         return r.view()
                     case ("POST", "due"):
-                        r.set_due(body["dates"])
-                        return {}
+                        return {"message": r.set_due(body.get("dates") or {}, body.get("stock") or {})}
                     case ("POST", "add"):
                         r.add(stock=body.get("stock", True) is not False)
                         return {}

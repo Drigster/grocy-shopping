@@ -188,14 +188,14 @@ function drawReceipt() {
         h("div", {className: "actions"}, h("button", {className: "main"}, "Remember it"), remove)), whole(r, t)];
   }
   const todo = r.lines.filter(x => !x.skip && !x.done), done = r.lines.filter(x => x.done), skipped = r.lines.filter(x => x.skip && !x.done);
-  if (panel === "due" && todo.length) return [...out, drawDue(r, todo, dates => post("due", {dates}))];
+  if (panel === "due" && (todo.length || r.stock.length)) return [...out, drawDue(r, todo, body => post("due", body))];
   const section = (title, list) => list.length ? [h("h2", {}, title), list.map(x => drawLine(r, x))] : [];
   if (todo.length) $("bar").replaceChildren(h("div", {className: "bar"}, h("div", {},
     h("span", {className: "num"}, h("b", {}, plural(todo.length, "item")), " ", euro(todo.reduce((s, x) => s + x.total, 0))),
     h("span", {className: "buttons"}, r.status === "ready" && h("button", {onclick: () => post("add", {stock: false})}, "Save products only"),
       h("button", {className: "main", onclick: () => post("add")}, "Add to stock")))));
   return [...out, r.status === "products" && h("div", {className: "note"}, "The products are in Grocy, but nothing from this receipt is in the stock."),
-    todo.length && h("div", {className: "actions"}, h("button", {onclick: () => { open = null; panel = "due"; typed = {}; draw(); window.scrollTo(0, 0); }}, "Enter due dates")),
+    (todo.length || r.stock.length) && h("div", {className: "actions"}, h("button", {onclick: () => { open = null; panel = "due"; typed = {}; draw(); window.scrollTo(0, 0); }}, "Enter due dates")),
     section(r.status === "products" ? "Not in stock" : "To add", todo), section("Left out", skipped), section("In stock", done),
     h("div", {className: "actions", style: "margin-top:24px"},
       done.length ? h("button", {onclick: () => { if (panel === "undo") post("undo"); else { panel = "undo"; draw(); } }}, panel === "undo" ? "Tap again to confirm" : "Take it out of stock") : "", remove), whole(r)];
@@ -227,20 +227,24 @@ function whole(r, mark) {
   }}, "Show the whole receipt");
   return h("div", {style: "margin-top:16px"}, b, place);
 }
-// All due dates on one screen. What was typed stays there if saving fails. Only what was changed is sent, the rest keeps following Grocy's defaults.
+// All due dates on one screen, of items to add and of what is in stock from this receipt. What was typed stays there if saving fails. Only what was changed is sent, the rest keeps following Grocy's defaults.
 function drawDue(r, list, save) {
-  const name = x => x.name || x.receipt_name, error = h("p", {className: "small", role: "alert", style: "color:var(--bad)"});
-  const rows = list.map(x => ({x, input: h("input", {id: "due-" + x.i, type: "date", min: r.date.slice(0, 10), value: typed[x.i] ?? x.due ?? "", oninput: e => { typed[x.i] = e.target.value; }})}));
+  const error = h("p", {className: "small", role: "alert", style: "color:var(--bad)"});
+  const row = (kind, id, name, due, about) => { const key = `${kind}-${id}`;
+    return {kind, id, name, about, due: due || "", input: h("input", {id: "due-" + key, type: "date", min: r.date.slice(0, 10), value: typed[key] ?? due ?? "", oninput: e => { typed[key] = e.target.value; }})}; };
+  const rows = [...list.map(x => row("dates", x.i, x.name || x.receipt_name, x.due)),
+    ...r.stock.map(s => row("stock", s.id, s.name, s.due, `${num(s.amount)} ${r.units[s.unit] || ""} in stock${s.open ? ", opened" : ""}`))];
   const submit = e => {
     e.preventDefault();
     const bad = rows.find(d => d.input.validity.badInput);
-    if (bad) { error.textContent = `${name(bad.x)}: the date isn't complete.`; bad.input.focus(); return; }
-    const changed = rows.filter(d => d.input.value !== (d.x.due || ""));
-    if (changed.length) save(Object.fromEntries(changed.map(d => [d.x.i, d.input.value]))); else { panel = null; draw(); }
+    if (bad) { error.textContent = `${bad.name}: the date isn't complete.`; bad.input.focus(); return; }
+    const changed = rows.filter(d => d.input.value !== d.due);
+    const part = kind => Object.fromEntries(changed.filter(d => d.kind === kind).map(d => [d.id, d.input.value]));
+    if (changed.length) save({dates: part("dates"), stock: part("stock")}); else { panel = null; draw(); }
   };
   return h("form", {onsubmit: submit, noValidate: true}, h("h2", {}, "Due dates"),
     h("p", {className: "soft small"}, "Dates already filled in are estimates from the product's default due days in Grocy, unless you changed them. Check them against the package. Leave the field empty for no due date."),
-    rows.map(({x, input}) => h("div", {className: "card due"}, h("label", {htmlFor: input.id}, name(x)), input)), error,
+    rows.map(({name, about, input}) => h("div", {className: "card due"}, h("label", {htmlFor: input.id}, name, about && h("div", {className: "soft small"}, about)), input)), error,
     h("div", {className: "actions"}, h("button", {className: "main"}, "Save dates"), h("button", {type: "button", onclick: () => { panel = null; draw(); }}, "Cancel")));
 }
 const unitName = (r, x) => r.units[x.unit] || "?";
